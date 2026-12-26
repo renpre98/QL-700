@@ -6,7 +6,7 @@ und Drehung des Treibers spielen deshalb keine Rolle.
 
 - Starten: `./ql-etikett.sh`
 - Startmenü-Eintrag: `./install.sh`
-- Tests: `.venv/bin/python -m unittest tests.test_ql`
+- Tests: `.venv/bin/python -m unittest discover tests -t .`
 
 Voraussetzung: ein in CUPS eingerichteter QL-700, für PDFs `poppler-utils`.
 
@@ -17,6 +17,18 @@ Voraussetzung: ein in CUPS eingerichteter QL-700, für PDFs `poppler-utils`.
 - Strg+D dupliziert, Strg+V fügt auch Bilder und Texte aus anderen Programmen ein, Strg+Mausrad zoomt.
 - Bilder und PDFs hineinziehen; weiße Ränder werden automatisch abgeschnitten.
 - Bei Endlosband richtet sich die Länge nach dem Inhalt, sofern „Länge automatisch“ aktiv ist.
+
+## Versandmarken
+
+PDF oder Bild einer Paketmarke auf das leere Fenster ziehen, über „Versandmarke“ öffnen oder
+`./ql-etikett.sh marke.pdf` aufrufen. Das Programm sucht die Bar- und Matrixcodes, trennt die Marke
+vom Beleg und legt Text und Barcodes nebeneinander auf 62-mm-Endlosband. Strichcodes behalten dabei
+möglichst ihre Originalbreite. Danach wird das Druckbild wieder eingelesen und geprüft, ob alle Codes
+lesbar sind. Alles geschieht lokal, die Marke wird nirgends hochgeladen.
+
+Es gibt keine festen Vorlagen je Anbieter. Stimmt der erkannte Bereich nicht, lässt er sich im Dialog
+mit der Maus neu aufziehen. Ob ein Versanddienst das umgeordnete Etikett annimmt, ist nicht garantiert:
+Adresse und Angaben vor dem Aufkleben prüfen.
 
 ## Optional: eingelegte Rolle erkennen
 

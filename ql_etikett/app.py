@@ -7,21 +7,22 @@ from PIL import Image
 from PyQt6.QtCore import (
     QLibraryInfo, QLocale, QMimeData, QRectF, QSettings, Qt, QTimer, QTranslator, pyqtSignal,
 )
-from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
     QFontComboBox, QFormLayout, QGraphicsScene, QGraphicsView, QGroupBox, QHBoxLayout, QInputDialog,
-    QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QScrollArea, QSlider, QSpinBox, QToolButton,
+    QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider, QSpinBox, QToolButton,
     QVBoxLayout, QWidget,
 )
 
-from . import ql
+from . import ql, shipping
 from .design import LabelItem, NAMES, image_to_b64, load_image, pdf_pages, pil_from_qimage, qimage_from_pil, render
 from .labels import BY_ID, DPMM, LABELS, find_by_media
 
 MIME = "application/x-ql-etikett-items"
 FILTER = "Etikett (*.ptl)"
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".pdf")
+PATTERN = " ".join("*" + e for e in IMAGE_EXT)
 MIN_AUTO = ql.MIN_LINES
 
 
@@ -101,6 +102,10 @@ class LabelScene(QGraphicsScene):
                 hints.append(f"{NAMES[i.kind]} ragt über den bedruckbaren Bereich hinaus und wird abgeschnitten.")
         if not self.label_items():
             errors.append("Das Etikett ist leer.")
+        codes = [c for i in self.label_items() for c in i.p.get("codes", [])]
+        if codes and not errors:
+            bad = shipping.readable(render(self.label_items(), *self.page_size()), codes)
+            hints += [f"⚠ Der Code {c} ist im Druckbild nicht lesbar." for c in bad]
         return errors, list(dict.fromkeys(hints))
 
     def render_print(self):
@@ -234,6 +239,122 @@ class PrintDialog(QDialog):
 
     def job(self):
         return ql.encode_job(self.img, self.scene.label, self.copies.value(), self.cut.currentData())
+
+
+class PageView(QWidget):
+    """Zeigt die Seite; mit der Maus lässt sich der Bereich der Marke neu aufziehen."""
+    selected = pyqtSignal(tuple)
+
+    def __init__(self, page, region):
+        super().__init__()
+        self.setMinimumSize(380, 480)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.size_ = page.size
+        small = page.copy()
+        small.thumbnail((1200, 1200))
+        self.pix = QPixmap.fromImage(qimage_from_pil(small))
+        self.region, self.start = region, None
+
+    def _view(self):
+        f = min(self.width() / self.size_[0], self.height() / self.size_[1])
+        return f, (self.width() - self.size_[0] * f) / 2, (self.height() - self.size_[1] * f) / 2
+
+    def _page(self, pos):
+        f, ox, oy = self._view()
+        return (min(self.size_[0], max(0, round((pos.x() - ox) / f))),
+                min(self.size_[1], max(0, round((pos.y() - oy) / f))))
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        f, ox, oy = self._view()
+        page = QRectF(ox, oy, self.size_[0] * f, self.size_[1] * f)
+        p.drawPixmap(page, self.pix, QRectF(self.pix.rect()))
+        l, t, r, b = self.region
+        box = QRectF(ox + l * f, oy + t * f, (r - l) * f, (b - t) * f)
+        shade = QPainterPath()
+        shade.addRect(page)
+        hole = QPainterPath()
+        hole.addRect(box)
+        p.fillPath(shade.subtracted(hole), QColor(60, 70, 80, 130))
+        p.setPen(QPen(QColor("#1976d2"), 2))
+        p.drawRect(box)
+
+    def mousePressEvent(self, e):
+        self.start = self._page(e.position())
+
+    def mouseMoveEvent(self, e):
+        if self.start:
+            (x0, y0), (x1, y1) = self.start, self._page(e.position())
+            if x0 != x1 and y0 != y1:
+                self.region = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+                self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self.start and self.start != self._page(e.position()):
+            self.selected.emit(self.region)
+        self.start = None
+
+
+class ShippingDialog(QDialog):
+    def __init__(self, parent, shipment):
+        super().__init__(parent)
+        self.setWindowTitle("Versandmarke aufbereiten")
+        self.ship, self.items = shipment, []
+        self.auto = shipment.region
+        self.page = PageView(shipment.page, shipment.region)
+        self.page.selected.connect(self._region)
+        self.preview = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
+        self.preview.setFixedSize(640, 300)
+        self.preview.setStyleSheet("background: #7d8590;")
+        self.info = QLabel(wordWrap=True)
+        left, right = QVBoxLayout(), QVBoxLayout()
+        left.addWidget(QLabel("Erkannte Marke. Bei Bedarf mit der Maus neu aufziehen:"))
+        left.addWidget(self.page, 1)
+        reset = QPushButton("Automatischer Bereich", autoDefault=False)
+        reset.clicked.connect(lambda: self._region(self.auto))
+        left.addWidget(reset)
+        right.addWidget(QLabel("So wird gedruckt (Endlosband 62 mm):"))
+        right.addWidget(self.preview)
+        right.addWidget(self.info)
+        right.addStretch()
+        box = QDialogButtonBox()
+        box.addButton("Abbrechen", QDialogButtonBox.ButtonRole.RejectRole)
+        self.ok = box.addButton("Übernehmen", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.ok.setDefault(True)
+        self.ok.setFocus()
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        right.addWidget(box)
+        lay = QHBoxLayout(self)
+        lay.addLayout(left, 1)
+        lay.addLayout(right)
+        self._region(shipment.region)
+
+    def _region(self, region):
+        self.ship.region = self.page.region = region
+        self.page.update()
+        self.items = shipping.to_items(self.ship.parts())
+        self.ok.setEnabled(bool(self.items))
+        if not self.items:
+            self.preview.clear()
+            self.info.setText("Der gewählte Bereich ist leer.")
+            return
+        width = max(i.rect().right() for i in self.items)
+        img = render(self.items, width, shipping.HEIGHT)
+        self.preview.setPixmap(QPixmap.fromImage(qimage_from_pil(img)).scaled(
+            620, 280, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        codes = [c for i in self.items for c in i.p["codes"]]
+        bad = shipping.readable(img, codes)
+        length = (width + 2 * shipping.TAPE.feed_margin) / DPMM
+        text = f"Etikettenlänge: {length:.0f} mm\n"
+        if not codes:
+            text += "⚠ Im gewählten Bereich wurde kein Bar- oder Matrixcode erkannt. Bitte Ergebnis genau prüfen."
+        elif bad:
+            text += "⚠ Im Druckbild nicht lesbar: " + ", ".join(bad)
+        else:
+            text += f"✓ Alle Codes im Druckbild lesbar ({len(codes)}): " + ", ".join(codes)
+        self.info.setText(text + "\n\nBitte vor dem Drucken prüfen, ob Adresse und alle Angaben vollständig sind.")
 
 
 class Panel(QScrollArea):
@@ -488,7 +609,7 @@ class MainWindow(QMainWindow):
         self.resize(1150, 680)
         self._reset()
         if path:
-            self.open_any(path)
+            QTimer.singleShot(0, lambda: self.open_any(path))
 
     def _actions(self):
         tb = self.addToolBar("Werkzeuge")
@@ -520,6 +641,7 @@ class MainWindow(QMainWindow):
         act("Rahmen", "draw-rectangle", lambda: self.add(LabelItem("rect", 300, 150)))
         act("Linie", "draw-line", lambda: self.add(LabelItem("rect", 300, 4, filled=True)))
         tb.addSeparator()
+        act("Versandmarke", "package-x-generic", self.open_shipping, "Ctrl+M")
         act("Drucken", "document-print", self.print, S.Print)
 
         # Kürzel gelten nur in der Zeichenfläche, damit Textfelder normal funktionieren.
@@ -611,13 +733,17 @@ class MainWindow(QMainWindow):
             self._reset()
 
     def open(self):
-        f, _ = QFileDialog.getOpenFileName(self, "Etikett öffnen", self._dir(), FILTER)
+        f, _ = QFileDialog.getOpenFileName(self, "Etikett öffnen", self._dir(),
+                                           f"Etiketten und Versandmarken (*.ptl {PATTERN});;{FILTER}")
         if f:
             self.open_any(f)
 
     def open_any(self, path):
         if not path.lower().endswith(".ptl"):
-            return self.insert_file(path)
+            # Auf leerem Etikett: Versandmarken aufbereiten, alles andere als Bild einfügen.
+            if self.scene.label_items() or not self.load_shipping(path, only_with_codes=True):
+                self.insert_file(path)
+            return
         if not self._may_discard():
             return
         try:
@@ -691,11 +817,62 @@ class MainWindow(QMainWindow):
         self.panel.text.selectAll()
 
     def add_image(self):
-        pattern = " ".join("*" + e for e in IMAGE_EXT)
-        f, _ = QFileDialog.getOpenFileName(self, "Bild oder PDF einfügen", self._dir(), f"Bilder und PDF ({pattern})")
+        f, _ = QFileDialog.getOpenFileName(self, "Bild oder PDF einfügen", self._dir(), f"Bilder und PDF ({PATTERN})")
         if f:
             self.settings.setValue("dir", str(Path(f).parent))
             self.insert_file(f)
+
+    def open_shipping(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Versandmarke öffnen", self._dir(), f"PDF und Bilder ({PATTERN})")
+        if f and self._may_discard():
+            self.settings.setValue("dir", str(Path(f).parent))
+            self.load_shipping(f)
+
+    def load_shipping(self, path, only_with_codes=False):
+        """Marke aufbereiten. False, wenn die Datei wie ein gewöhnliches Bild behandelt werden soll."""
+        page, ship = 1, None
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            pages = shipping.candidate_pages(path)
+            if len(pages) == 1:
+                ship = shipping.Shipment(path, pages[0])
+        except (OSError, ValueError, Image.DecompressionBombError) as e:
+            error = str(e)
+            pages = None
+        finally:
+            QApplication.restoreOverrideCursor()
+        if pages is None:
+            QMessageBox.warning(self, "Versandmarke", f"Die Datei konnte nicht gelesen werden:\n{error}")
+            return True
+        if ship is None:
+            if not pages:
+                if only_with_codes:
+                    return False
+                pages = list(range(1, pdf_pages(path) + 1))
+            choice, ok = QInputDialog.getItem(self, "Versandmarke", "Welche Seite enthält die Marke?",
+                                              [str(p) for p in pages], 0, False)
+            if not ok:
+                return True
+            page = int(choice)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                ship = shipping.Shipment(path, page)
+            finally:
+                QApplication.restoreOverrideCursor()
+        if only_with_codes and not ship.codes:
+            return False
+        dlg = ShippingDialog(self, ship)
+        if dlg.exec():
+            s = self.scene
+            s.clear()
+            s.label, s.landscape, s.auto = shipping.TAPE, True, True
+            for i in dlg.items:
+                s.addItem(i)
+            self.path = None
+            self.changed(fit=True)
+            self._snapshot()
+            self.statusBar().showMessage("Marke übernommen. Mit „Drucken“ ausgeben.", 8000)
+        return True
 
     def insert_file(self, path):
         page = 1

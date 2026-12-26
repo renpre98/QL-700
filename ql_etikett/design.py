@@ -21,7 +21,7 @@ SNAP = 8
 
 DEFAULTS = {
     "text": dict(text="Text", font="DejaVu Sans", size=24.0, bold=False, italic=False, align="left"),
-    "image": dict(data="", dither=True, threshold=128),
+    "image": dict(data="", dither=True, threshold=128, codes=[]),  # codes: müssen im Druck lesbar sein
     "qr": dict(text="https://", ec="m"),
     "barcode": dict(text="123456", type="code128", show_text=True),
     "rect": dict(stroke=4, filled=False, radius=0),
@@ -46,23 +46,24 @@ def trim(img):
     return img.crop(box) if box else img
 
 
-def load_image(path, page=1):
-    """Bild oder PDF-Seite als Graustufenbild mit abgeschnittenem Rand."""
+def load_image(path, page=1, crop=True, dpi=600):
+    """Bild oder PDF-Seite als Graustufenbild, auf Wunsch mit abgeschnittenem Rand."""
+    cut = trim if crop else (lambda im: im)
     if Path(path).suffix.lower() == ".pdf":
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "seite"
-            r = subprocess.run(["pdftoppm", "-r", "600", "-gray", "-png", "-singlefile", "-f", str(page),
+            r = subprocess.run(["pdftoppm", "-r", str(dpi), "-gray", "-png", "-singlefile", "-f", str(page),
                                 "-l", str(page), str(Path(path).absolute()), str(out)],
                                capture_output=True, text=True)
             png = out.with_suffix(".png")
             if r.returncode or not png.exists():
                 raise ValueError(r.stderr.strip() or "PDF konnte nicht gelesen werden")
             with Image.open(png) as im:
-                return trim(im.convert("L"))
+                return cut(im.convert("L"))
     with Image.open(path) as im:
         im = ImageOps.exif_transpose(im).convert("RGBA")
         bg = Image.new("RGBA", im.size, "white")
-        return trim(Image.alpha_composite(bg, im).convert("L"))
+        return cut(Image.alpha_composite(bg, im).convert("L"))
 
 
 def pdf_pages(path):

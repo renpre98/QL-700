@@ -11,5 +11,7 @@ Comment=Etiketten für den Brother QL-700 gestalten und drucken
 Exec="$dir/ql-etikett.sh" %f
 Icon=document-print
 Categories=Office;
+MimeType=application/pdf;
+InitialPreference=1
 EOF
 echo "Startmenü-Eintrag angelegt: $apps/ql-etikett.desktop"
