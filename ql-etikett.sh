@@ -7,4 +7,4 @@ if [ ! -f "$dir/.venv/ok" ]; then
         "$dir/.venv/bin/pip" install -q -r "$dir/requirements.txt" &&
         touch "$dir/.venv/ok" || exit 1
 fi
-PYTHONPATH="$dir" exec "$dir/.venv/bin/python" -m ptouch "$@"
+PYTHONPATH="$dir" exec "$dir/.venv/bin/python" -m ql_etikett "$@"

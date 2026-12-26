@@ -19,7 +19,7 @@ from . import ql
 from .design import LabelItem, NAMES, image_to_b64, load_image, pdf_pages, pil_from_qimage, qimage_from_pil, render
 from .labels import BY_ID, DPMM, LABELS, find_by_media
 
-MIME = "application/x-ptouch-items"
+MIME = "application/x-ql-etikett-items"
 FILTER = "Etikett (*.ptl)"
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".pdf")
 MIN_AUTO = ql.MIN_LINES
@@ -466,7 +466,7 @@ class Panel(QScrollArea):
 class MainWindow(QMainWindow):
     def __init__(self, path=None):
         super().__init__()
-        self.settings = QSettings("ptouch", "ptouch")
+        self.settings = QSettings("ql-etikett", "ql-etikett")
         self.path = None
         self.scene = LabelScene()
         self.scene.label = BY_ID.get(self.settings.value("label", "62"), BY_ID["62"])
@@ -572,7 +572,7 @@ class MainWindow(QMainWindow):
         self.a_undo.setEnabled(bool(self.undo_stack))
         self.a_redo.setEnabled(bool(self.redo_stack))
         name = Path(self.path).name if self.path else "Neues Etikett"
-        self.setWindowTitle(f"{name}[*] – P-touch")
+        self.setWindowTitle(f"{name}[*] – QL-Etikett")
         self.setWindowModified(self.state != self.saved)
 
     def _step(self, src, dst):
@@ -823,9 +823,9 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("ptouch")
-    app.setApplicationDisplayName("P-touch")
-    app.setDesktopFileName("ptouch")
+    app.setApplicationName("ql-etikett")
+    app.setApplicationDisplayName("QL-Etikett")
+    app.setDesktopFileName("ql-etikett")
     QLocale.setDefault(QLocale("de_DE"))
     tr = QTranslator(app)
     if tr.load("qtbase_de", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):

@@ -1,10 +1,10 @@
-# P-touch für den Brother QL-700
+# QL-Etikett für den Brother QL-700
 
 Etiketten gestalten und drucken unter Linux. Das Programm erzeugt die Druckdaten selbst
 (300 dpi, 1 Bit) und schickt sie über CUPS am Druckertreiber vorbei. Papierformat, Skalierung
 und Drehung des Treibers spielen deshalb keine Rolle.
 
-- Starten: `./ptouch.sh`
+- Starten: `./ql-etikett.sh`
 - Startmenü-Eintrag: `./install.sh`
 - Tests: `.venv/bin/python -m unittest tests.test_ql`
 
@@ -23,7 +23,7 @@ Voraussetzung: ein in CUPS eingerichteter QL-700, für PDFs `poppler-utils`.
 Damit der Druckdialog Rolle und Fehler (Deckel offen, Band leer) anzeigt, braucht das Programm
 Zugriff auf den Drucker:
 
-    sudo cp 70-ptouch-ql700.rules /etc/udev/rules.d/
+    sudo cp 70-ql-etikett.rules /etc/udev/rules.d/
     sudo udevadm control --reload
 
 Danach den Drucker einmal aus- und einschalten.

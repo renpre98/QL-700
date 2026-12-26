@@ -3,13 +3,13 @@
 dir=$(dirname "$(readlink -f "$0")")
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$apps"
-cat > "$apps/ptouch.desktop" <<EOF
+cat > "$apps/ql-etikett.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=P-touch Etiketten
+Name=QL-Etikett
 Comment=Etiketten für den Brother QL-700 gestalten und drucken
-Exec="$dir/ptouch.sh" %f
+Exec="$dir/ql-etikett.sh" %f
 Icon=document-print
 Categories=Office;
 EOF
-echo "Startmenü-Eintrag angelegt: $apps/ptouch.desktop"
+echo "Startmenü-Eintrag angelegt: $apps/ql-etikett.desktop"

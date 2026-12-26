@@ -7,10 +7,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PIL import Image
 from PyQt6.QtWidgets import QApplication
 
-from ptouch import ql
-from ptouch.app import LabelScene
-from ptouch.design import LabelItem
-from ptouch.labels import BY_ID, LABELS
+from ql_etikett import ql
+from ql_etikett.app import LabelScene
+from ql_etikett.design import LabelItem
+from ql_etikett.labels import BY_ID, LABELS
 
 app = QApplication.instance() or QApplication([])
 
