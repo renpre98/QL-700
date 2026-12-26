@@ -1,0 +1,1 @@
+SUBSYSTEM=="usbmisc", KERNEL=="lp*", ATTRS{idVendor}=="04f9", ATTRS{idProduct}=="2042", TAG+="uaccess"

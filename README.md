@@ -1,0 +1,41 @@
+# P-touch für den Brother QL-700
+
+Etiketten gestalten und drucken unter Linux. Das Programm erzeugt die Druckdaten selbst
+(300 dpi, 1 Bit) und schickt sie über CUPS am Druckertreiber vorbei. Papierformat, Skalierung
+und Drehung des Treibers spielen deshalb keine Rolle.
+
+- Starten: `./ptouch.sh`
+- Startmenü-Eintrag: `./install.sh`
+- Tests: `.venv/bin/python -m unittest tests.test_ql`
+
+Voraussetzung: ein in CUPS eingerichteter QL-700, für PDFs `poppler-utils`.
+
+## Bedienung
+
+- Graue Fläche = Papier, weiße Fläche = bedruckbar. Der graue Rand lässt sich technisch nicht bedrucken.
+- Objekte ziehen; am blauen Griff vergrößern. Pfeiltasten verschieben um einen Punkt, mit Umschalt um 1 mm.
+- Strg+D dupliziert, Strg+V fügt auch Bilder und Texte aus anderen Programmen ein, Strg+Mausrad zoomt.
+- Bilder und PDFs hineinziehen; weiße Ränder werden automatisch abgeschnitten.
+- Bei Endlosband richtet sich die Länge nach dem Inhalt, sofern „Länge automatisch“ aktiv ist.
+
+## Optional: eingelegte Rolle erkennen
+
+Damit der Druckdialog Rolle und Fehler (Deckel offen, Band leer) anzeigt, braucht das Programm
+Zugriff auf den Drucker:
+
+    sudo cp 70-ptouch-ql700.rules /etc/udev/rules.d/
+    sudo udevadm control --reload
+
+Danach den Drucker einmal aus- und einschalten.
+
+## Lizenz und Herkunft
+
+Copyright (C) 2026 renpre98
+
+Lizenziert unter der GNU General Public License, Version 3 (GPL-3.0), siehe [LICENSE](LICENSE).
+Das Programm wird ohne jede Gewährleistung bereitgestellt.
+
+Die Etikettenmaße stammen aus [brother_ql](https://github.com/pklaus/brother_ql) bzw. dem Fork
+brother_ql-inventree (GPL-3.0). Die Oberfläche nutzt PyQt6 (GPL-3.0).
+
+Dies ist kein offizielles Brother-Produkt. „Brother“ und „P-touch“ sind Marken der Brother Industries, Ltd.

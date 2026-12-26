@@ -1,0 +1,835 @@
+"""Bedienoberfläche."""
+import json
+import sys
+from pathlib import Path
+
+from PIL import Image
+from PyQt6.QtCore import (
+    QLibraryInfo, QLocale, QMimeData, QRectF, QSettings, Qt, QTimer, QTranslator, pyqtSignal,
+)
+from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+    QFontComboBox, QFormLayout, QGraphicsScene, QGraphicsView, QGroupBox, QHBoxLayout, QInputDialog,
+    QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QScrollArea, QSlider, QSpinBox, QToolButton,
+    QVBoxLayout, QWidget,
+)
+
+from . import ql
+from .design import LabelItem, NAMES, image_to_b64, load_image, pdf_pages, pil_from_qimage, qimage_from_pil, render
+from .labels import BY_ID, DPMM, LABELS, find_by_media
+
+MIME = "application/x-ptouch-items"
+FILTER = "Etikett (*.ptl)"
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".pdf")
+MIN_AUTO = ql.MIN_LINES
+
+
+class LabelScene(QGraphicsScene):
+    """Koordinaten: (0, 0) ist die linke obere Ecke der bedruckbaren Fläche."""
+    edited = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.label = BY_ID["62"]
+        self.landscape = True
+        self.auto = True
+        self.length_mm = 60.0
+        self.setItemIndexMethod(self.ItemIndexMethod.NoIndex)
+
+    def label_items(self):
+        return [i for i in self.items(Qt.SortOrder.AscendingOrder) if isinstance(i, LabelItem)]
+
+    def auto_axis(self):
+        if self.label.continuous and self.auto:
+            return "x" if self.landscape else "y"
+        return None
+
+    def length(self):
+        """Bedruckte Länge in Druckpunkten (in Bandrichtung)."""
+        if not self.label.continuous:
+            return self.label.printable[1]
+        if self.auto:
+            ends = [i.rect().right() if self.landscape else i.rect().bottom() for i in self.label_items()]
+            return min(ql.MAX_LINES, max([MIN_AUTO] + [round(e) for e in ends]))
+        margins = 2 * self.label.feed_margin
+        return min(ql.MAX_LINES, max(MIN_AUTO, round(self.length_mm * DPMM) - margins))
+
+    def page_size(self):
+        w, l = self.label.printable[0], self.length()
+        return (l, w) if self.landscape else (w, l)
+
+    def paper_rect(self):
+        lab = self.label
+        side = (lab.total[0] - lab.printable[0]) / 2
+        end = lab.feed_margin if lab.continuous else (lab.total[1] - lab.printable[1]) / 2
+        w, h = self.page_size()
+        mx, my = (end, side) if self.landscape else (side, end)
+        return QRectF(-mx, -my, w + 2 * mx, h + 2 * my)
+
+    def item_changed(self, _item):
+        self.edited.emit()
+        self.update()
+
+    def drawBackground(self, p, rect):
+        p.fillRect(rect, QColor("#7d8590"))
+        paper, page = self.paper_rect(), QRectF(0, 0, *self.page_size())
+        pen = QPen(QColor("#9aa7b5"), 1, Qt.PenStyle.DotLine)
+        pen.setCosmetic(True)
+        p.setPen(Qt.PenStyle.NoPen)
+        if self.label.round:
+            p.setBrush(QColor("#e8eaed"))
+            p.drawEllipse(paper)
+            p.setBrush(QColor("white"))
+            p.setPen(pen)
+            p.drawEllipse(page)
+        else:
+            p.setBrush(QColor("#e8eaed"))
+            p.drawRoundedRect(paper, 12, 12)
+            p.setBrush(QColor("white"))
+            p.setPen(pen)
+            p.drawRect(page)
+
+    def problems(self):
+        """Gründe, die gegen das Drucken sprechen: (Fehler, Hinweise)."""
+        errors, hints = [], []
+        page = QRectF(0, 0, *self.page_size())
+        for i in self.label_items():
+            if i.error:
+                errors.append(f"{NAMES[i.kind]}: {i.error}")
+            elif not page.contains(i.rect()):
+                hints.append(f"{NAMES[i.kind]} ragt über den bedruckbaren Bereich hinaus und wird abgeschnitten.")
+        if not self.label_items():
+            errors.append("Das Etikett ist leer.")
+        return errors, list(dict.fromkeys(hints))
+
+    def render_print(self):
+        """1-Bit-Bild in Druckrichtung."""
+        img = render(self.label_items(), *self.page_size())
+        return img.transpose(Image.Transpose.ROTATE_90) if self.landscape else img
+
+    # --- Speichern ---
+    def to_dict(self):
+        return dict(version=1, label=self.label.id, landscape=self.landscape, auto=self.auto,
+                    length_mm=self.length_mm, items=[i.to_dict() for i in self.label_items()])
+
+    def load_dict(self, d):
+        items = [LabelItem.from_dict(i) for i in d["items"]]  # erst prüfen, dann ersetzen
+        label = BY_ID[d["label"]]
+        self.clear()
+        self.label, self.landscape = label, d["landscape"]
+        self.auto, self.length_mm = d["auto"], d["length_mm"]
+        for i in items:
+            self.addItem(i)
+
+
+class View(QGraphicsView):
+    dropped = pyqtSignal(str)
+
+    def __init__(self, scene):
+        super().__init__(scene)
+        self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        self.setDragMode(self.DragMode.RubberBandDrag)
+        self.setViewportUpdateMode(self.ViewportUpdateMode.FullViewportUpdate)
+        self.setAcceptDrops(True)
+
+    def fit(self):
+        r = self.scene().paper_rect()
+        m = max(30, r.height() * 0.08)
+        r = r.adjusted(-m, -m, m, m)
+        self.scene().setSceneRect(r)
+        self.fitInView(r, Qt.AspectRatioMode.KeepAspectRatio)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fit()
+
+    def mouseReleaseEvent(self, e):
+        super().mouseReleaseEvent(e)
+        self.fit()
+
+    def wheelEvent(self, e):
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            f = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+            self.scale(f, f)
+        else:
+            super().wheelEvent(e)
+
+    @staticmethod
+    def _files(mime):
+        return [u.toLocalFile() for u in mime.urls() if u.toLocalFile().lower().endswith(IMAGE_EXT + (".ptl",))]
+
+    def dragEnterEvent(self, e):
+        if self._files(e.mimeData()):
+            e.acceptProposedAction()
+
+    dragMoveEvent = dragEnterEvent
+
+    def dropEvent(self, e):
+        for f in self._files(e.mimeData()):
+            self.dropped.emit(f)
+        e.acceptProposedAction()
+
+
+class PrintDialog(QDialog):
+    def __init__(self, parent, scene, hints):
+        super().__init__(parent)
+        self.setWindowTitle("Etikett drucken")
+        self.scene, self.img = scene, scene.render_print()
+        shown = self.img.transpose(Image.Transpose.ROTATE_270) if scene.landscape else self.img
+        pic = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
+        pic.setPixmap(QPixmap.fromImage(qimage_from_pil(shown)).scaled(
+            640, 420, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        pic.setStyleSheet("background: #7d8590; padding: 12px;")
+
+        paper = scene.paper_rect()
+        size = f"{paper.width() / DPMM:.0f} × {paper.height() / DPMM:.0f} mm"
+        self.copies = QSpinBox(minimum=1, maximum=200)
+        self.cut = QComboBox()
+        self.cut.addItem("Nach jedem Etikett", "each")
+        self.cut.addItem("Nur am Ende", "end")
+        self.status = QLabel(wordWrap=True)
+
+        form = QFormLayout()
+        form.addRow("Etikett:", QLabel(f"{scene.label.name} ({size})"))
+        form.addRow("Drucker:", self.status)
+        if hints:
+            form.addRow("Hinweis:", QLabel("\n".join(hints), wordWrap=True))
+        form.addRow("Anzahl:", self.copies)
+        form.addRow("Schneiden:", self.cut)
+        box = QDialogButtonBox()
+        box.addButton("Abbrechen", QDialogButtonBox.ButtonRole.RejectRole)
+        ok = box.addButton("Drucken", QDialogButtonBox.ButtonRole.AcceptRole)
+        ok.setIcon(QIcon.fromTheme("document-print"))
+        ok.setDefault(True)
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addWidget(pic)
+        lay.addLayout(form)
+        lay.addWidget(box)
+        self._check()
+
+    def _check(self):
+        queue = ql.find_queue()
+        if not queue:
+            self.status.setText("Kein QL-700 in CUPS gefunden")
+            return
+        try:
+            st = ql.read_status()
+        except ql.PrinterError as e:
+            self.status.setText(str(e))
+            return
+        lab = self.scene.label
+        if st is None:
+            self.status.setText(f"{queue}. Bitte prüfen, ob die passende Rolle eingelegt ist: {lab.name}")
+        elif st.errors:
+            self.status.setText("⚠ " + ", ".join(st.errors))
+        elif (st.width_mm, st.length_mm) != (lab.width_mm, lab.length_mm):
+            found = find_by_media(st.width_mm, st.length_mm)
+            name = found.name if found else f"{st.width_mm} × {st.length_mm} mm"
+            self.status.setText(f"⚠ Eingelegt ist: {name}. Der Drucker wird das Etikett ablehnen.")
+        else:
+            self.status.setText("Bereit, passende Rolle eingelegt")
+
+    def job(self):
+        return ql.encode_job(self.img, self.scene.label, self.copies.value(), self.cut.currentData())
+
+
+class Panel(QScrollArea):
+    """Einstellungen für Etikett und ausgewähltes Objekt."""
+
+    def __init__(self, win):
+        super().__init__()
+        self.win, self.scene, self.item, self.busy = win, win.scene, None, False
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setMinimumWidth(350)
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.addWidget(self._label_group())
+        lay.addWidget(self._item_group())
+        self.hint = QLabel("Objekt über die Werkzeugleiste einfügen oder auf dem Etikett anklicken.\n\n"
+                           "Bilder und PDFs lassen sich auch hineinziehen.", wordWrap=True)
+        lay.addWidget(self.hint)
+        lay.addStretch()
+        self.setWidget(body)
+
+    def _mm(self, lo=-1000, hi=1100):
+        s = QDoubleSpinBox(minimum=lo, maximum=hi, decimals=1, singleStep=0.5, suffix=" mm")
+        s.setKeyboardTracking(False)
+        return s
+
+    def _label_group(self):
+        g = QGroupBox("Etikett")
+        self.lf = f = QFormLayout(g)
+        self.l_type = QComboBox()
+        for l in LABELS:
+            self.l_type.addItem(l.name, l.id)
+        self.l_orient = QComboBox()
+        self.l_orient.addItems(["Querformat", "Hochformat"])
+        self.l_auto = QCheckBox("Länge automatisch")
+        self.l_len = self._mm(12.7, 1000)
+        self.l_info = QLabel()
+        f.addRow("Rolle:", self.l_type)
+        f.addRow("Ausrichtung:", self.l_orient)
+        f.addRow("", self.l_auto)
+        f.addRow("Länge:", self.l_len)
+        f.addRow("Größe:", self.l_info)
+        self.l_type.activated.connect(self._label_edit)
+        self.l_orient.activated.connect(self._label_edit)
+        self.l_auto.toggled.connect(self._label_edit)
+        self.l_len.valueChanged.connect(self._label_edit)
+        return g
+
+    def _item_group(self):
+        self.g = g = QGroupBox("Objekt")
+        self.f = f = QFormLayout(g)
+        self.rows = {}
+
+        def row(key, title, widget, kinds):
+            f.addRow(title, widget)
+            self.rows[key] = (widget, kinds)
+            return widget
+
+        every = tuple(NAMES)
+        self.text = row("text", "Inhalt:", QPlainTextEdit(), ("text", "qr", "barcode"))
+        self.text.setFixedHeight(90)
+        self.text.setTabChangesFocus(True)
+        self.font_ = row("font", "Schrift:", QFontComboBox(), ("text",))
+        self.font_.setSizePolicy(self.l_type.sizePolicy())
+        self.font_.setMinimumContentsLength(12)
+        self.size = row("size", "Größe:", QDoubleSpinBox(minimum=4, maximum=800, decimals=1, suffix=" pt"), ("text",))
+        style = QWidget()
+        h = QHBoxLayout(style)
+        h.setContentsMargins(0, 0, 0, 0)
+        self.bold, self.italic = QCheckBox("Fett"), QCheckBox("Kursiv")
+        h.addWidget(self.bold)
+        h.addWidget(self.italic)
+        h.addStretch()
+        row("style", "Stil:", style, ("text",))
+        self.align = row("align", "Zeilen:", QComboBox(), ("text",))
+        for t, v in (("Linksbündig", "left"), ("Zentriert", "center"), ("Rechtsbündig", "right")):
+            self.align.addItem(t, v)
+        self.btype = row("type", "Typ:", QComboBox(), ("barcode",))
+        for t, v in (("Code 128", "code128"), ("Code 39", "code39"), ("EAN-13", "ean13"), ("EAN-8", "ean8")):
+            self.btype.addItem(t, v)
+        self.show_text = row("show_text", "", QCheckBox("Klartext anzeigen"), ("barcode",))
+        self.ec = row("ec", "Fehlerkorrektur:", QComboBox(), ("qr",))
+        for t, v in (("Niedrig", "l"), ("Mittel", "m"), ("Hoch", "q"), ("Sehr hoch", "h")):
+            self.ec.addItem(t, v)
+        self.dither = row("dither", "", QCheckBox("Graustufen rastern (Fotos)"), ("image",))
+        self.threshold = row("threshold", "Schwelle:", QSlider(Qt.Orientation.Horizontal, minimum=1, maximum=255), ("image",))
+        self.stroke = row("stroke", "Strichstärke:", self._mm(0.1, 50), ("rect",))
+        self.radius = row("radius", "Eckenradius:", self._mm(0, 50), ("rect",))
+        self.filled = row("filled", "", QCheckBox("Gefüllt"), ("rect",))
+        self.x_, self.y_ = row("x", "X:", self._mm(), every), row("y", "Y:", self._mm(), every)
+        self.w_ = row("w", "Breite:", self._mm(0.1), ("image", "qr", "barcode", "rect"))
+        self.h_ = row("h", "Höhe:", self._mm(0.1), ("image", "barcode", "rect"))
+        self.rot = row("rot", "Drehung:", QComboBox(), every)
+        for r in (0, 90, 180, 270):
+            self.rot.addItem(f"{r}°", r)
+        tools = QWidget()
+        h = QHBoxLayout(tools)
+        h.setContentsMargins(0, 0, 0, 0)
+        for icon, symbol, tip, fn in (
+            ("align-horizontal-center", "↔", "Waagerecht zentrieren", lambda: self.win.center("x")),
+            ("align-vertical-center", "↕", "Senkrecht zentrieren", lambda: self.win.center("y")),
+            ("zoom-fit-best", "⤢", "Auf Etikettengröße bringen", self.win.fit_item),
+            ("object-order-front", "▲", "Nach vorne", lambda: self.win.order(1)),
+            ("object-order-back", "▼", "Nach hinten", lambda: self.win.order(-1)),
+            ("edit-delete", "✕", "Löschen", self.win.delete),
+        ):
+            b = QToolButton(icon=QIcon.fromTheme(icon), toolTip=tip)
+            if b.icon().isNull():
+                b.setText(symbol)
+            b.clicked.connect(fn)
+            h.addWidget(b)
+        h.addStretch()
+        row("tools", "Anordnen:", tools, every)
+
+        self.text.textChanged.connect(lambda: self._set("text", self.text.toPlainText()))
+        self.font_.currentFontChanged.connect(lambda q: self._set("font", q.family()))
+        self.size.valueChanged.connect(lambda v: self._set("size", v))
+        self.bold.toggled.connect(lambda v: self._set("bold", v))
+        self.italic.toggled.connect(lambda v: self._set("italic", v))
+        self.show_text.toggled.connect(lambda v: self._set("show_text", v))
+        self.filled.toggled.connect(lambda v: self._set("filled", v))
+        self.dither.toggled.connect(lambda v: self._set("dither", v))
+        self.threshold.valueChanged.connect(lambda v: self._set("threshold", v))
+        self.stroke.valueChanged.connect(lambda v: self._set("stroke", max(1, round(v * DPMM))))
+        self.radius.valueChanged.connect(lambda v: self._set("radius", round(v * DPMM)))
+        for combo, key in ((self.align, "align"), (self.btype, "type"), (self.ec, "ec")):
+            combo.activated.connect(lambda _i, c=combo, k=key: self._set(k, c.currentData()))
+        for s in (self.x_, self.y_):
+            s.valueChanged.connect(self._move)
+        self.w_.valueChanged.connect(lambda v: self._resize("w", v))
+        self.h_.valueChanged.connect(lambda v: self._resize("h", v))
+        self.rot.activated.connect(self._rotate)
+        return g
+
+    # --- Eingaben übernehmen ---
+    def _label_edit(self, *_):
+        if self.busy:
+            return
+        s = self.scene
+        s.label = BY_ID[self.l_type.currentData()]
+        s.landscape = self.l_orient.currentIndex() == 0
+        s.auto = self.l_auto.isChecked()
+        s.length_mm = self.l_len.value()
+        self.win.view.fit()
+        self.win.changed()
+
+    def _set(self, key, value):
+        if self.busy or not self.item:
+            return
+        self.item.p[key] = value
+        self.item.refresh()
+        self.win.changed(fit=True)
+
+    def _move(self, *_):
+        if not self.busy and self.item:
+            self.item.setPos(self.x_.value() * DPMM, self.y_.value() * DPMM)
+            self.win.changed(fit=True)
+
+    def _resize(self, dim, v):
+        if self.busy or not self.item:
+            return
+        i, v = self.item, v * DPMM
+        if i.kind == "image":
+            f = v / getattr(i, dim)
+            i.w, i.h = i.w * f, i.h * f
+        elif i.kind == "qr":
+            i.w = i.h = v
+        else:
+            setattr(i, dim, v)
+        i.refresh()
+        self.win.changed(fit=True)
+
+    def _rotate(self, *_):
+        if self.item:
+            self.item.rotate_to(self.rot.currentData())
+            self.win.changed(fit=True)
+
+    # --- Anzeige aktualisieren ---
+    def sync(self):
+        self.busy = True
+        s = self.scene
+        self.l_type.setCurrentIndex(self.l_type.findData(s.label.id))
+        self.l_orient.setCurrentIndex(0 if s.landscape else 1)
+        self.l_auto.setChecked(s.auto)
+        self.l_len.setValue(s.length_mm)
+        self.lf.setRowVisible(self.l_auto, s.label.continuous)
+        self.lf.setRowVisible(self.l_len, s.label.continuous and not s.auto)
+        r = s.paper_rect()
+        self.l_info.setText(f"{r.width() / DPMM:.0f} × {r.height() / DPMM:.0f} mm")
+
+        sel = [i for i in s.selectedItems() if isinstance(i, LabelItem)]
+        self.item = i = sel[0] if len(sel) == 1 else None
+        self.g.setVisible(i is not None)
+        self.hint.setVisible(i is None)
+        if i:
+            self.g.setTitle(NAMES[i.kind])
+            p = i.p
+            for w, kinds in self.rows.values():
+                self.f.setRowVisible(w, i.kind in kinds)
+            if "text" in p and self.text.toPlainText() != p["text"]:
+                self.text.setPlainText(p["text"])
+            if i.kind == "text":
+                if self.font_.currentFont().family() != p["font"]:
+                    self.font_.setCurrentFont(QFont(p["font"]))
+                self.size.setValue(p["size"])
+                self.bold.setChecked(p["bold"])
+                self.italic.setChecked(p["italic"])
+                self.align.setCurrentIndex(self.align.findData(p["align"]))
+            elif i.kind == "barcode":
+                self.btype.setCurrentIndex(self.btype.findData(p["type"]))
+                self.show_text.setChecked(p["show_text"])
+            elif i.kind == "qr":
+                self.ec.setCurrentIndex(self.ec.findData(p["ec"]))
+            elif i.kind == "image":
+                self.dither.setChecked(p["dither"])
+                self.threshold.setValue(p["threshold"])
+                self.f.setRowVisible(self.threshold, not p["dither"])
+            elif i.kind == "rect":
+                self.stroke.setValue(p["stroke"] / DPMM)
+                self.radius.setValue(p["radius"] / DPMM)
+                self.filled.setChecked(p["filled"])
+            self.x_.setValue(i.x() / DPMM)
+            self.y_.setValue(i.y() / DPMM)
+            self.w_.setValue(i.w / DPMM)
+            self.h_.setValue(i.h / DPMM)
+            self.rot.setCurrentIndex(self.rot.findData(i.rot))
+        self.busy = False
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, path=None):
+        super().__init__()
+        self.settings = QSettings("ptouch", "ptouch")
+        self.path = None
+        self.scene = LabelScene()
+        self.scene.label = BY_ID.get(self.settings.value("label", "62"), BY_ID["62"])
+        self.view = View(self.scene)
+        self.panel = Panel(self)
+        body = QWidget()
+        h = QHBoxLayout(body)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(self.view, 1)
+        h.addWidget(self.panel)
+        self.setCentralWidget(body)
+        self._actions()
+        self.timer = QTimer(self, singleShot=True, interval=350)
+        self.timer.timeout.connect(self._snapshot)
+        self.undo_stack, self.redo_stack, self.state, self.saved = [], [], None, None
+        self.scene.edited.connect(self.changed)
+        self.scene.selectionChanged.connect(self.panel.sync)
+        self.view.dropped.connect(self.open_any)
+        self.resize(1150, 680)
+        self._reset()
+        if path:
+            self.open_any(path)
+
+    def _actions(self):
+        tb = self.addToolBar("Werkzeuge")
+        tb.setMovable(False)
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        S = QKeySequence.StandardKey
+
+        def act(text, icon, fn, key=None, bar=True):
+            a = QAction(QIcon.fromTheme(icon), text, self)
+            a.triggered.connect(lambda _=False: fn())
+            if key:
+                a.setShortcut(QKeySequence(key))
+                a.setToolTip(f"{text} ({a.shortcut().toString(QKeySequence.SequenceFormat.NativeText)})")
+            (tb if bar else self).addAction(a)
+            return a
+
+        act("Neu", "document-new", self.new, S.New)
+        act("Öffnen", "document-open", self.open, S.Open)
+        act("Speichern", "document-save", self.save, S.Save)
+        act("Speichern unter", "document-save-as", self.save_as, "Ctrl+Shift+S", bar=False)
+        tb.addSeparator()
+        self.a_undo = act("Rückgängig", "edit-undo", self.undo, "Ctrl+Z")
+        self.a_redo = act("Wiederholen", "edit-redo", self.redo, "Ctrl+Shift+Z")
+        tb.addSeparator()
+        act("Text", "insert-text", self.add_text, "Ctrl+T")
+        act("Bild/PDF", "insert-image", self.add_image, "Ctrl+I")
+        act("QR-Code", "view-barcode-qr", lambda: self.add(LabelItem("qr", 250, 250)))
+        act("Barcode", "view-barcode", lambda: self.add(LabelItem("barcode", 400, 150)))
+        act("Rahmen", "draw-rectangle", lambda: self.add(LabelItem("rect", 300, 150)))
+        act("Linie", "draw-line", lambda: self.add(LabelItem("rect", 300, 4, filled=True)))
+        tb.addSeparator()
+        act("Drucken", "document-print", self.print, S.Print)
+
+        # Kürzel gelten nur in der Zeichenfläche, damit Textfelder normal funktionieren.
+        for key, fn in ((S.Delete, self.delete), (S.Copy, self.copy), (S.Cut, self.cut), (S.Paste, self.paste),
+                        ("Ctrl+D", self.duplicate), (S.SelectAll, self.select_all)):
+            a = QAction(self.view)
+            a.setShortcut(QKeySequence(key))
+            a.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            a.triggered.connect(lambda _=False, f=fn: f())
+            self.view.addAction(a)
+        for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
+            for mod, n in (("", 1), ("Shift+", 12)):
+                a = QAction(self.view)
+                a.setShortcut(QKeySequence(mod + key))
+                a.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                a.triggered.connect(lambda _=False, x=dx * n, y=dy * n: self.nudge(x, y))
+                self.view.addAction(a)
+
+    # --- Zustand, Rückgängig ---
+    def _dump(self):
+        return json.dumps(self.scene.to_dict(), ensure_ascii=False)
+
+    def _reset(self):
+        """Aktueller Stand gilt als gespeichert, Verlauf leeren."""
+        self.timer.stop()
+        self.undo_stack, self.redo_stack = [], []
+        self.state = self.saved = self._dump()
+        self.view.fit()
+        self._refresh_ui()
+
+    def changed(self, fit=False):
+        self.panel.sync()
+        self.scene.update()
+        if fit:
+            self.view.fit()
+        self.timer.start()
+
+    def _snapshot(self):
+        self.timer.stop()
+        now = self._dump()
+        if now != self.state:
+            self.undo_stack.append(self.state)
+            del self.undo_stack[:-100]
+            self.redo_stack.clear()
+            self.state = now
+        self._refresh_ui()
+
+    def _refresh_ui(self):
+        self.panel.sync()
+        self.a_undo.setEnabled(bool(self.undo_stack))
+        self.a_redo.setEnabled(bool(self.redo_stack))
+        name = Path(self.path).name if self.path else "Neues Etikett"
+        self.setWindowTitle(f"{name}[*] – P-touch")
+        self.setWindowModified(self.state != self.saved)
+
+    def _step(self, src, dst):
+        self._snapshot()
+        if src:
+            dst.append(self.state)
+            self.state = src.pop()
+            self.scene.load_dict(json.loads(self.state))
+            self.timer.stop()
+            self.view.fit()
+            self._refresh_ui()
+
+    def undo(self):
+        self._step(self.undo_stack, self.redo_stack)
+
+    def redo(self):
+        self._step(self.redo_stack, self.undo_stack)
+
+    # --- Dateien ---
+    def _may_discard(self):
+        self._snapshot()
+        if self.state == self.saved:
+            return True
+        B = QMessageBox.StandardButton
+        box = QMessageBox(QMessageBox.Icon.Question, "Etikett speichern?",
+                          "Das Etikett wurde geändert. Änderungen speichern?", B.Save | B.Discard | B.Cancel, self)
+        for button, text in ((B.Save, "Speichern"), (B.Discard, "Verwerfen"), (B.Cancel, "Abbrechen")):
+            box.button(button).setText(text)
+        r = box.exec()
+        return self.save() if r == B.Save else r == B.Discard
+
+    def new(self):
+        if self._may_discard():
+            self.scene.clear()
+            self.path = None
+            self._reset()
+
+    def open(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Etikett öffnen", self._dir(), FILTER)
+        if f:
+            self.open_any(f)
+
+    def open_any(self, path):
+        if not path.lower().endswith(".ptl"):
+            return self.insert_file(path)
+        if not self._may_discard():
+            return
+        try:
+            self.scene.load_dict(json.loads(Path(path).read_text("utf-8")))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            QMessageBox.warning(self, "Öffnen", f"Die Datei konnte nicht geöffnet werden:\n{e}")
+            return
+        self.path = path
+        self.settings.setValue("dir", str(Path(path).parent))
+        self._reset()
+
+    def _dir(self):
+        return self.settings.value("dir", str(Path.home()))
+
+    def save(self):
+        return self._write(self.path) if self.path else self.save_as()
+
+    def save_as(self):
+        f, _ = QFileDialog.getSaveFileName(self, "Etikett speichern", self.path or self._dir() + "/Etikett.ptl", FILTER)
+        if not f:
+            return False
+        return self._write(f if f.lower().endswith(".ptl") else f + ".ptl")
+
+    def _write(self, path):
+        self._snapshot()
+        try:
+            Path(path).write_text(self.state, "utf-8")
+        except OSError as e:
+            QMessageBox.warning(self, "Speichern", f"Speichern fehlgeschlagen:\n{e}")
+            return False
+        self.path, self.saved = path, self.state
+        self.settings.setValue("dir", str(Path(path).parent))
+        self._refresh_ui()
+        return True
+
+    def closeEvent(self, e):
+        if self._may_discard():
+            self.settings.setValue("label", self.scene.label.id)
+            self.timer.stop()
+            self.scene.selectionChanged.disconnect(self.panel.sync)  # Szene wird vor dem Panel zerstört
+            e.accept()
+        else:
+            e.ignore()
+
+    # --- Objekte ---
+    def selected(self):
+        return [i for i in self.scene.selectedItems() if isinstance(i, LabelItem)]
+
+    def add(self, item, keep_pos=False):
+        s = self.scene
+        items = s.label_items()
+        item.setZValue(max([i.zValue() for i in items], default=0) + 1)
+        if not keep_pos:
+            # Auf Bändern mit automatischer Länge hinten anfügen, sonst mittig einsetzen.
+            w, h = s.page_size()
+            x, y = max(0, (w - item.w) // 2), max(0, (h - item.h) // 2)
+            if s.auto_axis() == "x":
+                x = max([i.rect().right() + 24 for i in items], default=0)
+            elif s.auto_axis() == "y":
+                y = max([i.rect().bottom() + 24 for i in items], default=0)
+            item.setPos(x, y)
+        s.clearSelection()
+        s.addItem(item)
+        item.setSelected(True)
+        self.view.setFocus()
+        self.changed(fit=True)
+
+    def add_text(self):
+        self.add(LabelItem("text"))
+        self.panel.text.setFocus()
+        self.panel.text.selectAll()
+
+    def add_image(self):
+        pattern = " ".join("*" + e for e in IMAGE_EXT)
+        f, _ = QFileDialog.getOpenFileName(self, "Bild oder PDF einfügen", self._dir(), f"Bilder und PDF ({pattern})")
+        if f:
+            self.settings.setValue("dir", str(Path(f).parent))
+            self.insert_file(f)
+
+    def insert_file(self, path):
+        page = 1
+        pdf = path.lower().endswith(".pdf")
+        try:
+            n = pdf_pages(path) if pdf else 1
+            if n > 1:
+                page, ok = QInputDialog.getInt(self, "PDF einfügen", f"Seite (1–{n}):", 1, 1, n)
+                if not ok:
+                    return
+            img = load_image(path, page)
+        except (OSError, ValueError, Image.DecompressionBombError) as e:
+            QMessageBox.warning(self, "Bild einfügen", f"Die Datei konnte nicht gelesen werden:\n{e}")
+            return
+        self.insert_image(img, dither=not pdf)
+
+    def insert_image(self, img, dither=True):
+        w, h = self.scene.page_size()
+        axis = self.scene.auto_axis()
+        fx = float("inf") if axis == "x" else w / img.width
+        fy = float("inf") if axis == "y" else h / img.height
+        f = min(fx, fy)
+        self.add(LabelItem("image", img.width * f, img.height * f, data=image_to_b64(img), dither=dither,
+                           threshold=160))
+
+    def delete(self):
+        for i in self.selected():
+            self.scene.removeItem(i)
+        self.changed(fit=True)
+
+    def copy(self):
+        items = self.selected()
+        if items:
+            m = QMimeData()
+            m.setData(MIME, json.dumps([i.to_dict() for i in items]).encode())
+            QApplication.clipboard().setMimeData(m)
+
+    def cut(self):
+        self.copy()
+        self.delete()
+
+    def _insert_dicts(self, dicts):
+        new = []
+        for d in dicts:
+            it = LabelItem.from_dict(d)
+            it.setPos(d["x"] + 24, d["y"] + 24)
+            self.add(it, keep_pos=True)
+            new.append(it)
+        for it in new:
+            it.setSelected(True)
+
+    def paste(self):
+        m = QApplication.clipboard().mimeData()
+        if m.hasFormat(MIME):
+            self._insert_dicts(json.loads(bytes(m.data(MIME))))
+        elif m.hasImage():
+            q = QApplication.clipboard().image()
+            if not q.isNull():
+                self.insert_image(pil_from_qimage(self._on_white(q)))
+        elif m.hasText() and m.text().strip():
+            self.add(LabelItem("text", text=m.text().strip()))
+
+    @staticmethod
+    def _on_white(q):
+        out = q.convertToFormat(q.Format.Format_RGB32)
+        out.fill(QColor("white"))
+        p = QPainter(out)
+        p.drawImage(0, 0, q)
+        p.end()
+        return out
+
+    def duplicate(self):
+        self._insert_dicts([i.to_dict() for i in self.selected()])
+
+    def select_all(self):
+        for i in self.scene.label_items():
+            i.setSelected(True)
+
+    def nudge(self, dx, dy):
+        for i in self.selected():
+            i.moveBy(dx, dy)
+
+    def center(self, axis):
+        w, h = self.scene.page_size()
+        for i in self.selected():
+            i.setX((w - i.w) / 2) if axis == "x" else i.setY((h - i.h) / 2)
+        self.changed(fit=True)
+
+    def order(self, d):
+        zs = [i.zValue() for i in self.scene.label_items()]
+        for i in self.selected():
+            i.setZValue(max(zs) + 1 if d > 0 else min(zs) - 1)
+        self.changed()
+
+    def fit_item(self):
+        """Objekt so groß wie möglich auf dem Etikett platzieren."""
+        for i in self.selected():
+            axis = self.scene.auto_axis()
+            w, h = self.scene.page_size()
+            f = min(float("inf") if axis == "x" else w / i.w, float("inf") if axis == "y" else h / i.h)
+            if i.kind == "text":
+                i.p["size"] = max(4.0, int(i.p["size"] * f * 10) / 10)
+            else:
+                i.w, i.h = i.w * f, i.h * f
+            i.refresh()
+            w, h = self.scene.page_size()
+            i.setPos(i.x() if axis == "x" else (w - i.w) / 2, i.y() if axis == "y" else (h - i.h) / 2)
+        self.changed(fit=True)
+
+    # --- Drucken ---
+    def print(self):
+        errors, hints = self.scene.problems()
+        if errors:
+            QMessageBox.warning(self, "Drucken", "So kann nicht gedruckt werden:\n\n" + "\n".join(errors))
+            return
+        dlg = PrintDialog(self, self.scene, hints)
+        if dlg.exec():
+            try:
+                job = ql.send(dlg.job(), Path(self.path).stem if self.path else "Etikett")
+            except ql.PrinterError as e:
+                QMessageBox.warning(self, "Drucken", str(e))
+                return
+            self.statusBar().showMessage(f"An den Drucker gesendet ({job})", 8000)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("ptouch")
+    app.setApplicationDisplayName("P-touch")
+    app.setDesktopFileName("ptouch")
+    QLocale.setDefault(QLocale("de_DE"))
+    tr = QTranslator(app)
+    if tr.load("qtbase_de", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(tr)
+    win = MainWindow(sys.argv[1] if len(sys.argv) > 1 else None)
+    win.show()
+    sys.exit(app.exec())
