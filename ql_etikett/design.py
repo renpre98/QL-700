@@ -1,6 +1,7 @@
 """Etikettenobjekte und Rendering. Szeneneinheit = ein Druckpunkt."""
 import base64
 import io
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -15,18 +16,39 @@ from PyQt6.QtWidgets import QGraphicsItem
 
 from .labels import DPMM
 
+# num: welche Zahl im Text beim Drucken hochzählt (0 = erste, -1 = keine)
 PT = 300 / 72  # Druckpunkte pro Schriftpunkt
 HANDLE = 22
 SNAP = 8
 
 DEFAULTS = {
-    "text": dict(text="Text", font="DejaVu Sans", size=24.0, bold=False, italic=False, align="left"),
+    "text": dict(text="Text", font="DejaVu Sans", size=24.0, bold=False, italic=False, align="left", num=-1),
     "image": dict(data="", dither=True, threshold=128, codes=[]),  # codes: müssen im Druck lesbar sein
-    "qr": dict(text="https://", ec="m"),
-    "barcode": dict(text="123456", type="code128", show_text=True),
+    "qr": dict(text="https://", ec="m", num=-1),
+    "barcode": dict(text="123456", type="code128", show_text=True, num=-1),
     "rect": dict(stroke=4, filled=False, radius=0),
 }
 NAMES = {"text": "Text", "image": "Bild", "qr": "QR-Code", "barcode": "Barcode", "rect": "Rahmen/Linie"}
+
+
+def numbers(text):
+    """Alle Zahlen im Text als Treffer mit Position."""
+    return list(re.finditer(r"[0-9]+", text))
+
+
+def count_up(text, index, add, digits=None):
+    """Zahl Nr. index um add erhöhen; führende Nullen bleiben erhalten.
+
+    digits: nur so viele Stellen zählen (EAN: ohne Prüfziffer, die neu berechnet wird).
+    """
+    found = numbers(text)
+    if not 0 <= index < len(found):
+        return text
+    m = found[index]
+    old = m[0]
+    if digits and len(old) == digits + 1:
+        old = old[:digits]
+    return text[:m.start()] + str(int(old) + add).zfill(len(old)) + text[m.end():]
 
 
 def qimage_from_pil(img):
@@ -112,6 +134,29 @@ class LabelItem(QGraphicsItem):
 
     def rect(self):
         return QRectF(self.x(), self.y(), self.w, self.h)
+
+    # --- Fortlaufende Nummern ---
+    def is_numbered(self):
+        return 0 <= self.p.get("num", -1) < len(numbers(self.p.get("text", "")))
+
+    def counted(self, add):
+        """Text mit weitergezählter Nummer."""
+        digits = {"ean13": 12, "ean8": 7}.get(self.p.get("type")) if self.kind == "barcode" else None
+        return count_up(self.p["text"], self.p["num"], add, digits)
+
+    def set_text(self, text, base, centered=(False, False)):
+        """Text ersetzen; base ist das Rechteck, an dem sich die Ausrichtung orientiert."""
+        self.p["text"] = text
+        self.refresh()
+        f = {"center": 0.5, "right": 1}.get(self.p.get("align"), 0)
+        if self.rot in (180, 270):
+            f = 1 - f  # Zeilenanfang liegt rechts bzw. unten
+        fx, fy = (0, f) if self.rot % 180 else (f, 0)
+        if centered[0]:
+            fx = 0.5
+        if centered[1]:
+            fy = 0.5
+        self.setPos(base.x() + (base.width() - self.w) * fx, base.y() + (base.height() - self.h) * fy)
 
     # --- Inhalt neu aufbauen ---
     def refresh(self):

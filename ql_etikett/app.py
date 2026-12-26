@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from . import ql, shipping
-from .design import LabelItem, NAMES, image_to_b64, load_image, pdf_pages, pil_from_qimage, qimage_from_pil, render
+from .design import LabelItem, NAMES, image_to_b64, load_image, numbers, pdf_pages, pil_from_qimage, qimage_from_pil, render
 from .labels import BY_ID, DPMM, LABELS, find_by_media
 
 MIME = "application/x-ql-etikett-items"
@@ -24,6 +24,7 @@ FILTER = "Etikett (*.ptl)"
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".pdf")
 PATTERN = " ".join("*" + e for e in IMAGE_EXT)
 MIN_AUTO = ql.MIN_LINES
+MAX_LABELS = 500  # je Druckauftrag
 
 
 class LabelScene(QGraphicsScene):
@@ -113,6 +114,31 @@ class LabelScene(QGraphicsScene):
         img = render(self.label_items(), *self.page_size())
         return img.transpose(Image.Transpose.ROTATE_90) if self.landscape else img
 
+    # --- Fortlaufende Nummern ---
+    def is_numbered(self):
+        return any(i.is_numbered() for i in self.label_items())
+
+    def count(self, add):
+        """Alle Nummern um add weiterzählen."""
+        w, h = self.page_size()
+        axis = self.auto_axis()
+        for i in self.label_items():
+            if i.is_numbered():
+                r = i.rect()
+                # Was mittig auf dem Etikett steht, bleibt mittig.
+                centered = (axis != "x" and abs(r.center().x() - w / 2) <= 1,
+                            axis != "y" and abs(r.center().y() - h / 2) <= 1)
+                i.set_text(i.counted(add), r, centered)
+
+    def series(self, count, step, first=0):
+        """Kopien des Etiketts mit fortlaufenden Nummern; das Original bleibt unverändert."""
+        state = self.to_dict()
+        for n in range(first, count):
+            copy = LabelScene()
+            copy.load_dict(state)
+            copy.count(n * step)
+            yield copy
+
     # --- Speichern ---
     def to_dict(self):
         return dict(version=1, label=self.label.id, landscape=self.landscape, auto=self.auto,
@@ -180,12 +206,19 @@ class PrintDialog(QDialog):
     def __init__(self, parent, scene, hints):
         super().__init__(parent)
         self.setWindowTitle("Etikett drucken")
-        self.scene, self.img = scene, scene.render_print()
-        shown = self.img.transpose(Image.Transpose.ROTATE_270) if scene.landscape else self.img
-        pic = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
-        pic.setPixmap(QPixmap.fromImage(qimage_from_pil(shown)).scaled(
-            640, 420, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self.scene, self.hints, self.images = scene, hints, []
+        self.numbered = scene.is_numbered()
+        self.pic = pic = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         pic.setStyleSheet("background: #7d8590; padding: 12px;")
+        pic.setFixedSize(664, 320)
+        self.shown = QSpinBox(minimum=1, maximum=1, prefix="Etikett ")
+        self.shown.valueChanged.connect(self._preview)
+        self.count = QSpinBox(minimum=1, maximum=MAX_LABELS, value=1)
+        self.step = QSpinBox(minimum=1, maximum=1000)
+        self.go_on = QCheckBox("Danach im Etikett weiterzählen")
+        self.range = QLabel(wordWrap=True)
+        self.count.valueChanged.connect(self._series_changed)
+        self.step.valueChanged.connect(self._series_changed)
 
         paper = scene.paper_rect()
         size = f"{paper.width() / DPMM:.0f} × {paper.height() / DPMM:.0f} mm"
@@ -200,7 +233,14 @@ class PrintDialog(QDialog):
         form.addRow("Drucker:", self.status)
         if hints:
             form.addRow("Hinweis:", QLabel("\n".join(hints), wordWrap=True))
-        form.addRow("Anzahl:", self.copies)
+        if self.numbered:
+            self.count.setValue(10)
+            form.addRow("Vorschau:", self.shown)
+            form.addRow("Fortlaufend:", self.count)
+            form.addRow("Schrittweite:", self.step)
+            form.addRow("Nummern:", self.range)
+            form.addRow("", self.go_on)
+        form.addRow("Je Nummer:" if self.numbered else "Anzahl:", self.copies)
         form.addRow("Schneiden:", self.cut)
         box = QDialogButtonBox()
         box.addButton("Abbrechen", QDialogButtonBox.ButtonRole.RejectRole)
@@ -213,7 +253,61 @@ class PrintDialog(QDialog):
         lay.addWidget(pic)
         lay.addLayout(form)
         lay.addWidget(box)
+        self._series_changed()
         self._check()
+
+    def _series_changed(self, *_):
+        n = self.count.value()
+        self.copies.setMaximum(min(200, MAX_LABELS // n))
+        self.shown.setMaximum(n)
+        self.shown.setSuffix(f" von {n}")
+        if self.numbered:
+            rows = []
+            for i in self.scene.label_items():
+                if i.is_numbered():
+                    first, last = (i.counted(k * self.step.value()).replace("\n", " ") for k in (0, n - 1))
+                    rows.append(first if n == 1 else f"{first}  bis  {last}")
+            self.range.setText("\n".join(dict.fromkeys(rows)))
+        self._preview()
+
+    def _preview(self, *_):
+        n = self.shown.value()
+        scene = next(self.scene.series(n, self.step.value(), n - 1))
+        img = scene.render_print()
+        if scene.landscape:
+            img = img.transpose(Image.Transpose.ROTATE_270)
+        self.pic.setPixmap(QPixmap.fromImage(qimage_from_pil(img)).scaled(
+            640, 296, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+    def accept(self):
+        """Alle Etiketten erzeugen und prüfen, bevor etwas gedruckt wird."""
+        images, errors, hints = [], [], []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for n, scene in enumerate(self.scene.series(self.count.value(), self.step.value()), 1):
+                e, h = scene.problems()
+                errors += [f"Etikett {n}: {t}" for t in e]
+                hints += [f"Etikett {n}: {t}" for t in h if t not in self.hints]
+                images.append(scene.render_print())
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        def short(lines):
+            return "\n".join(lines[:8] + ([f"… und {len(lines) - 8} weitere"] if len(lines) > 8 else []))
+
+        if errors:
+            QMessageBox.warning(self, "Drucken", "So kann nicht gedruckt werden:\n\n" + short(errors))
+            return
+        if hints:
+            box = QMessageBox(QMessageBox.Icon.Warning, "Drucken", short(hints), parent=self)
+            go = box.addButton("Trotzdem drucken", QMessageBox.ButtonRole.AcceptRole)
+            back = box.addButton("Zurück", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(back)
+            box.exec()
+            if box.clickedButton() is not go:
+                return
+        self.images = images
+        super().accept()
 
     def _check(self):
         queue = ql.find_queue()
@@ -238,7 +332,7 @@ class PrintDialog(QDialog):
             self.status.setText("Bereit, passende Rolle eingelegt")
 
     def job(self):
-        return ql.encode_job(self.img, self.scene.label, self.copies.value(), self.cut.currentData())
+        return ql.encode_job(self.images, self.scene.label, self.copies.value(), self.cut.currentData())
 
 
 class PageView(QWidget):
@@ -417,6 +511,9 @@ class Panel(QScrollArea):
         self.text = row("text", "Inhalt:", QPlainTextEdit(), ("text", "qr", "barcode"))
         self.text.setFixedHeight(90)
         self.text.setTabChangesFocus(True)
+        self.num = row("num", "Hochzählen:", QComboBox(), ("text", "qr", "barcode"))
+        self.num.setToolTip("Diese Zahl erhöht sich beim Drucken von Etikett zu Etikett")
+        self.num.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.font_ = row("font", "Schrift:", QFontComboBox(), ("text",))
         self.font_.setSizePolicy(self.l_type.sizePolicy())
         self.font_.setMinimumContentsLength(12)
@@ -480,7 +577,7 @@ class Panel(QScrollArea):
         self.threshold.valueChanged.connect(lambda v: self._set("threshold", v))
         self.stroke.valueChanged.connect(lambda v: self._set("stroke", max(1, round(v * DPMM))))
         self.radius.valueChanged.connect(lambda v: self._set("radius", round(v * DPMM)))
-        for combo, key in ((self.align, "align"), (self.btype, "type"), (self.ec, "ec")):
+        for combo, key in ((self.align, "align"), (self.btype, "type"), (self.ec, "ec"), (self.num, "num")):
             combo.activated.connect(lambda _i, c=combo, k=key: self._set(k, c.currentData()))
         for s in (self.x_, self.y_):
             s.valueChanged.connect(self._move)
@@ -556,6 +653,14 @@ class Panel(QScrollArea):
                 self.f.setRowVisible(w, i.kind in kinds)
             if "text" in p and self.text.toPlainText() != p["text"]:
                 self.text.setPlainText(p["text"])
+            if "num" in p:
+                self.num.clear()
+                self.num.addItem("Nein", -1)
+                for n, m in enumerate(numbers(p["text"])):
+                    before = p["text"][:m.start()].split("\n")[-1][-14:]
+                    self.num.addItem(f"{before}[{m[0]}]", n)
+                self.num.setCurrentIndex(max(0, self.num.findData(p["num"])))
+                self.num.setEnabled(self.num.count() > 1)
             if i.kind == "text":
                 if self.font_.currentFont().family() != p["font"]:
                     self.font_.setCurrentFont(QFont(p["font"]))
@@ -995,6 +1100,10 @@ class MainWindow(QMainWindow):
             except ql.PrinterError as e:
                 QMessageBox.warning(self, "Drucken", str(e))
                 return
+            if dlg.go_on.isChecked():
+                self.scene.count(dlg.count.value() * dlg.step.value())
+                self.changed(fit=True)
+                self._snapshot()
             self.statusBar().showMessage(f"An den Drucker gesendet ({job})", 8000)
 
 

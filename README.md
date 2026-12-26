@@ -18,6 +18,12 @@ Voraussetzung: ein in CUPS eingerichteter QL-700, für PDFs `poppler-utils`.
 - Bilder und PDFs hineinziehen; weiße Ränder werden automatisch abgeschnitten.
 - Bei Endlosband richtet sich die Länge nach dem Inhalt, sofern „Länge automatisch“ aktiv ist.
 
+## Fortlaufende Nummern
+
+Text, QR-Code oder Barcode mit der Startnummer anlegen (z. B. `Regal 001`) und rechts unter „Hochzählen“
+die Zahl wählen. Im Druckdialog Anzahl und Schrittweite angeben. Führende Nullen bleiben erhalten, bei
+EAN wird die Prüfziffer neu berechnet. Mehrere Objekte zählen gemeinsam weiter.
+
 ## Versandmarken
 
 PDF oder Bild einer Paketmarke auf das leere Fenster ziehen, über „Versandmarke“ öffnen oder

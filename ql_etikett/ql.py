@@ -21,11 +21,32 @@ class PrinterError(Exception):
     pass
 
 
-def encode_job(img: Image.Image, label: Label, copies=1, cut="each") -> bytes:
-    """Druckdaten für ein 1-Bit-Bild (Schwarz = 0) in Druckrichtung.
+def encode_job(images, label: Label, copies=1, cut="each") -> bytes:
+    """Druckdaten für ein oder mehrere 1-Bit-Bilder (Schwarz = 0) in Druckrichtung.
 
+    copies: Exemplare je Bild, direkt nacheinander.
     cut: "each" schneidet nach jedem Etikett, "end" nur am Schluss.
     """
+    if isinstance(images, Image.Image):
+        images = [images]
+    pages = [page for img in images for page in [_raster(img, label)] * copies]
+    out = bytearray(RESET)
+    for n, (height, raster) in enumerate(pages):
+        out += b"\x1biz" + struct.pack(
+            "<BBBBLBB", 0x80 | 0x40 | 0x0E, 0x0A if label.continuous else 0x0B,
+            label.width_mm, label.length_mm, height, 0 if n == 0 else 1, 0)
+        out += b"\x1biM" + (b"\x40" if cut == "each" else b"\x00")
+        if cut == "each":
+            out += b"\x1biA\x01"
+        out += b"\x1biK\x08"  # am Ende schneiden
+        out += b"\x1bid" + struct.pack("<H", label.feed_margin)
+        out += raster
+        out += b"\x1a" if n == len(pages) - 1 else b"\x0c"
+    return bytes(out)
+
+
+def _raster(img, label):
+    """(Zeilenzahl, Rasterbefehle) für ein Bild."""
     if img.mode != "1":
         raise ValueError("1-Bit-Bild erwartet")
     if img.width != label.printable[0]:
@@ -42,21 +63,7 @@ def encode_job(img: Image.Image, label: Label, copies=1, cut="each") -> bytes:
     # Der Druckkopf zählt von rechts nach links, gesetztes Bit = schwarz.
     bits = page.transpose(Image.Transpose.FLIP_LEFT_RIGHT).tobytes("raw", "1;I")
     row = HEAD_DOTS // 8
-    raster = b"".join(b"g\x00" + bytes([row]) + bits[i:i + row] for i in range(0, len(bits), row))
-
-    out = bytearray(RESET)
-    for n in range(copies):
-        out += b"\x1biz" + struct.pack(
-            "<BBBBLBB", 0x80 | 0x40 | 0x0E, 0x0A if label.continuous else 0x0B,
-            label.width_mm, label.length_mm, height, 0 if n == 0 else 1, 0)
-        out += b"\x1biM" + (b"\x40" if cut == "each" else b"\x00")
-        if cut == "each":
-            out += b"\x1biA\x01"
-        out += b"\x1biK\x08"  # am Ende schneiden
-        out += b"\x1bid" + struct.pack("<H", label.feed_margin)
-        out += raster
-        out += b"\x1a" if n == copies - 1 else b"\x0c"
-    return bytes(out)
+    return height, b"".join(b"g\x00" + bytes([row]) + bits[i:i + row] for i in range(0, len(bits), row))
 
 
 # --- Ausgabe über CUPS ------------------------------------------------------
