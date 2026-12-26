@@ -40,6 +40,23 @@ class Encode(unittest.TestCase):
         self.assertEqual((st.width_mm, st.length_mm, st.errors), (29, 90, ["Deckel ist offen"]))
 
 
+class Orientation(unittest.TestCase):
+    def test_landscape_is_wide(self):
+        from ql_etikett.app import MainWindow
+        w = MainWindow()
+        for l in LABELS:
+            if l.continuous or l.width_mm == l.length_mm:
+                continue
+            w.panel.l_type.setCurrentIndex(w.panel.l_type.findData(l.id))
+            for index in (0, 1):
+                w.panel.l_orient.setCurrentIndex(index)
+                w.panel._label_edit()
+                pw, ph = w.scene.page_size()
+                self.assertEqual(pw > ph, index == 0, l.id)
+                self.assertEqual(w.panel.l_orient.currentIndex(), index)
+        w.scene.selectionChanged.disconnect()
+
+
 class Scene(unittest.TestCase):
     def test_render_sizes_and_roundtrip(self):
         for l in LABELS:

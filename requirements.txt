@@ -4,3 +4,4 @@ segno
 python-barcode
 numpy
 zxing-cpp
+openpyxl

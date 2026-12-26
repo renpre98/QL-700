@@ -14,6 +14,7 @@ from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QGraphicsItem
 
+from . import table
 from .labels import DPMM
 
 # num: welche Zahl im Text beim Drucken hochzählt (0 = erste, -1 = keine)
@@ -22,7 +23,7 @@ HANDLE = 22
 SNAP = 8
 
 DEFAULTS = {
-    "text": dict(text="Text", font="DejaVu Sans", size=24.0, bold=False, italic=False, align="left", num=-1),
+    "text": dict(text="Text", font="DejaVu Sans", size=24.0, bold=False, italic=False, align="left", num=-1, shrink=True),
     "image": dict(data="", dither=True, threshold=128, codes=[]),  # codes: müssen im Druck lesbar sein
     "qr": dict(text="https://", ec="m", num=-1),
     "barcode": dict(text="123456", type="code128", show_text=True, num=-1),
@@ -32,8 +33,9 @@ NAMES = {"text": "Text", "image": "Bild", "qr": "QR-Code", "barcode": "Barcode",
 
 
 def numbers(text):
-    """Alle Zahlen im Text als Treffer mit Position."""
-    return list(re.finditer(r"[0-9]+", text))
+    """Alle Zahlen im Text als Treffer mit Position, außer in Platzhaltern wie {Spalte 3}."""
+    skip = [m.span() for m in table.FIELD.finditer(text)]
+    return [m for m in re.finditer(r"[0-9]+", text) if not any(a <= m.start() < b for a, b in skip)]
 
 
 def count_up(text, index, add, digits=None):
@@ -144,6 +146,17 @@ class LabelItem(QGraphicsItem):
         digits = {"ean13": 12, "ean8": 7}.get(self.p.get("type")) if self.kind == "barcode" else None
         return count_up(self.p["text"], self.p["num"], add, digits)
 
+    def shrink_to(self, w, h, base, centered, others=()):
+        """Schrift verkleinern, bis der Text in w × h passt (None = unbegrenzt) und others nicht überdeckt."""
+        def fits():
+            r = self.rect()
+            return ((w is None or (r.left() >= -1 and r.right() <= w + 1))
+                    and (h is None or (r.top() >= -1 and r.bottom() <= h + 1))
+                    and not any(r.intersects(o.rect()) for o in others))
+        while not fits() and self.p["size"] > 5:
+            self.p["size"] = max(5, self.p["size"] * 0.96)
+            self.set_text(self.p["text"], base, centered)
+
     def set_text(self, text, base, centered=(False, False)):
         """Text ersetzen; base ist das Rechteck, an dem sich die Ausrichtung orientiert."""
         self.p["text"] = text
@@ -161,12 +174,14 @@ class LabelItem(QGraphicsItem):
     # --- Inhalt neu aufbauen ---
     def refresh(self):
         self.prepareGeometryChange()
-        self.error = ""
+        self.error = self.pending = ""
         self._cache = None
         try:
             getattr(self, "_build_" + self.kind)()
         except (BarcodeError, ValueError, segno.DataOverflowError) as e:
             self.error = str(e) or "Ungültiger Inhalt"
+            if table.fields(self.p.get("text", "")):  # Inhalt kommt erst beim Seriendruck
+                self.error, self.pending = "", self.p["text"]
         self.w, self.h = max(1, round(self.w)), max(1, round(self.h))
         self.update()
 
@@ -239,14 +254,15 @@ class LabelItem(QGraphicsItem):
             p.rotate(self.rot)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("black"))
-        if self.error:
-            p.setPen(QPen(QColor("#c62828"), 3))
+        if self.error or self.pending:
+            p.setPen(QPen(QColor("#c62828" if self.error else "#607d8b"), 3))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(QRectF(0, 0, w, h))
             f = QFont("DejaVu Sans")
             f.setPixelSize(26)
             p.setFont(f)
-            p.drawText(QRectF(4, 4, w - 8, h - 8), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.error)
+            p.drawText(QRectF(4, 4, w - 8, h - 8), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                       self.error or f"{NAMES[self.kind]}: {self.pending}")
         elif self.kind == "text":
             p.drawPath(self._cache)
         elif self.kind == "image":

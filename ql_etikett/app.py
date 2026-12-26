@@ -11,17 +11,18 @@ from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, Q
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
     QFontComboBox, QFormLayout, QGraphicsScene, QGraphicsView, QGroupBox, QHBoxLayout, QInputDialog,
-    QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider, QSpinBox, QToolButton,
+    QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QToolButton,
     QVBoxLayout, QWidget,
 )
 
-from . import ql, shipping
+from . import ql, shipping, table
 from .design import LabelItem, NAMES, image_to_b64, load_image, numbers, pdf_pages, pil_from_qimage, qimage_from_pil, render
 from .labels import BY_ID, DPMM, LABELS, find_by_media
 
 MIME = "application/x-ql-etikett-items"
 FILTER = "Etikett (*.ptl)"
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".pdf")
+TABLE_PATTERN = " ".join("*" + e for e in table.EXTENSIONS)
 PATTERN = " ".join("*" + e for e in IMAGE_EXT)
 MIN_AUTO = ql.MIN_LINES
 MAX_LABELS = 500  # je Druckauftrag
@@ -37,6 +38,9 @@ class LabelScene(QGraphicsScene):
         self.landscape = True
         self.auto = True
         self.length_mm = 60.0
+        self.overlaps = []  # beim Ausfüllen entstandene Überdeckungen
+        self.table = None  # geladene Liste
+        self.table_ref = None  # Verweis darauf, wird mitgespeichert
         self.setItemIndexMethod(self.ItemIndexMethod.NoIndex)
 
     def label_items(self):
@@ -92,13 +96,30 @@ class LabelScene(QGraphicsScene):
             p.setPen(pen)
             p.drawRect(page)
 
+    def fields(self):
+        return list(dict.fromkeys(f for i in self.label_items() for f in table.fields(i.p.get("text", ""))))
+
+    def is_merge(self):
+        """Werden Spalten der geladenen Liste verwendet?"""
+        known = [h.lower() for h in self.table.headers] if self.table else []
+        return any(f.lower() in known for f in self.fields())
+
+    def merge_problems(self):
+        """Wie problems(), aber für die Vorlage; die Inhalte prüft der Druckdialog je Zeile."""
+        known = [h.lower() for h in self.table.headers]
+        errors = [f"{NAMES[i.kind]}: {i.error}" for i in self.label_items() if i.error]
+        return errors, [f"Die Spalte {{{f}}} gibt es in der Liste nicht." for f in self.fields()
+                        if f.lower() not in known]
+
     def problems(self):
         """Gründe, die gegen das Drucken sprechen: (Fehler, Hinweise)."""
-        errors, hints = [], []
+        errors, hints = [], list(self.overlaps)
         page = QRectF(0, 0, *self.page_size())
         for i in self.label_items():
             if i.error:
                 errors.append(f"{NAMES[i.kind]}: {i.error}")
+            elif i.pending:
+                errors.append(f"{NAMES[i.kind]}: Für {i.pending} fehlt eine passende Liste.")
             elif not page.contains(i.rect()):
                 hints.append(f"{NAMES[i.kind]} ragt über den bedruckbaren Bereich hinaus und wird abgeschnitten.")
         if not self.label_items():
@@ -118,31 +139,45 @@ class LabelScene(QGraphicsScene):
     def is_numbered(self):
         return any(i.is_numbered() for i in self.label_items())
 
-    def count(self, add):
-        """Alle Nummern um add weiterzählen."""
+    def count(self, add, row=None):
+        """Alle Nummern um add weiterzählen und Platzhalter mit einer Listenzeile füllen."""
         w, h = self.page_size()
         axis = self.auto_axis()
-        for i in self.label_items():
-            if i.is_numbered():
+        items = self.label_items()
+        # Nachbarn, die in der Vorlage frei stehen, sollen auch ausgefüllt frei bleiben.
+        free = {i: [o for o in items if o is not i and o.kind != "rect" and not o.rect().intersects(i.rect())]
+                for i in items}
+        for i in items:
+            old = i.p.get("text", "")
+            new = i.counted(add) if i.is_numbered() else old
+            merged = row is not None and bool(table.fields(new))
+            if merged:
+                new = table.fill(new, row)
+            if new != old:
                 r = i.rect()
                 # Was mittig auf dem Etikett steht, bleibt mittig.
                 centered = (axis != "x" and abs(r.center().x() - w / 2) <= 1,
                             axis != "y" and abs(r.center().y() - h / 2) <= 1)
-                i.set_text(i.counted(add), r, centered)
+                i.set_text(new, r, centered)
+                if merged and i.kind == "text" and i.p["shrink"]:
+                    i.shrink_to(None if axis == "x" else w, None if axis == "y" else h, r, centered, free[i])
+        self.overlaps = list(dict.fromkeys(
+            f"{NAMES[i.kind]} überdeckt {NAMES[o.kind]}." for i in items for o in free[i]
+            if i.kind == "text" and i.rect().intersects(o.rect())))
 
-    def series(self, count, step, first=0):
-        """Kopien des Etiketts mit fortlaufenden Nummern; das Original bleibt unverändert."""
+    def series(self, count, step, first=0, rows=None):
+        """Kopien mit fortlaufenden Nummern und Listenzeilen; das Original bleibt unverändert."""
         state = self.to_dict()
         for n in range(first, count):
             copy = LabelScene()
             copy.load_dict(state)
-            copy.count(n * step)
+            copy.count(n * step, rows[n] if rows else None)
             yield copy
 
     # --- Speichern ---
     def to_dict(self):
         return dict(version=1, label=self.label.id, landscape=self.landscape, auto=self.auto,
-                    length_mm=self.length_mm, items=[i.to_dict() for i in self.label_items()])
+                    length_mm=self.length_mm, table=self.table_ref, items=[i.to_dict() for i in self.label_items()])
 
     def load_dict(self, d):
         items = [LabelItem.from_dict(i) for i in d["items"]]  # erst prüfen, dann ersetzen
@@ -150,6 +185,7 @@ class LabelScene(QGraphicsScene):
         self.clear()
         self.label, self.landscape = label, d["landscape"]
         self.auto, self.length_mm = d["auto"], d["length_mm"]
+        self.table_ref = d.get("table")
         for i in items:
             self.addItem(i)
 
@@ -188,7 +224,8 @@ class View(QGraphicsView):
 
     @staticmethod
     def _files(mime):
-        return [u.toLocalFile() for u in mime.urls() if u.toLocalFile().lower().endswith(IMAGE_EXT + (".ptl",))]
+        return [u.toLocalFile() for u in mime.urls() if u.toLocalFile().lower().endswith(
+            IMAGE_EXT + table.EXTENSIONS + (".ptl",))]
 
     def dragEnterEvent(self, e):
         if self._files(e.mimeData()):
@@ -207,7 +244,8 @@ class PrintDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Etikett drucken")
         self.scene, self.hints, self.images = scene, hints, []
-        self.numbered = scene.is_numbered()
+        self.numbered, self.merge = scene.is_numbered(), scene.is_merge()
+        self.list = None
         self.pic = pic = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         pic.setStyleSheet("background: #7d8590; padding: 12px;")
         pic.setFixedSize(664, 320)
@@ -217,6 +255,8 @@ class PrintDialog(QDialog):
         self.step = QSpinBox(minimum=1, maximum=1000)
         self.go_on = QCheckBox("Danach im Etikett weiterzählen")
         self.range = QLabel(wordWrap=True)
+        if self.merge:
+            self._build_list()
         self.count.valueChanged.connect(self._series_changed)
         self.step.valueChanged.connect(self._series_changed)
 
@@ -233,18 +273,22 @@ class PrintDialog(QDialog):
         form.addRow("Drucker:", self.status)
         if hints:
             form.addRow("Hinweis:", QLabel("\n".join(hints), wordWrap=True))
-        if self.numbered:
-            self.count.setValue(10)
+        if self.numbered or self.merge:
             form.addRow("Vorschau:", self.shown)
-            form.addRow("Fortlaufend:", self.count)
+        if self.merge:
+            form.addRow("Zeilen:", self.list_box)
+        if self.numbered:
+            if not self.merge:
+                self.count.setValue(10)
+                form.addRow("Fortlaufend:", self.count)
             form.addRow("Schrittweite:", self.step)
             form.addRow("Nummern:", self.range)
             form.addRow("", self.go_on)
-        form.addRow("Je Nummer:" if self.numbered else "Anzahl:", self.copies)
+        form.addRow("Je Zeile:" if self.merge else "Je Nummer:" if self.numbered else "Anzahl:", self.copies)
         form.addRow("Schneiden:", self.cut)
         box = QDialogButtonBox()
         box.addButton("Abbrechen", QDialogButtonBox.ButtonRole.RejectRole)
-        ok = box.addButton("Drucken", QDialogButtonBox.ButtonRole.AcceptRole)
+        ok = self.ok = box.addButton("Drucken", QDialogButtonBox.ButtonRole.AcceptRole)
         ok.setIcon(QIcon.fromTheme("document-print"))
         ok.setDefault(True)
         box.accepted.connect(self.accept)
@@ -256,9 +300,69 @@ class PrintDialog(QDialog):
         self._series_changed()
         self._check()
 
+    def _build_list(self):
+        """Tabelle mit ankreuzbaren Zeilen."""
+        t = self.scene.table
+        self.list = QTableWidget(len(t.rows), len(t.headers))
+        self.list.setHorizontalHeaderLabels(t.headers)
+        self.list.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.list.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.list.setFixedHeight(170)
+        for r, row in enumerate(t.rows):
+            for c, h in enumerate(t.headers):
+                cell = QTableWidgetItem(row[h].replace("\n", " "))
+                if c == 0:
+                    cell.setFlags(cell.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    cell.setCheckState(Qt.CheckState.Checked if r < MAX_LABELS else Qt.CheckState.Unchecked)
+                self.list.setItem(r, c, cell)
+        self.list.itemChanged.connect(self._series_changed)
+        self.list.currentCellChanged.connect(self._show_row)
+        self.list_info = QLabel()
+        self.list_box = QWidget()
+        lay = QVBoxLayout(self.list_box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.list)
+        line = QHBoxLayout()
+        line.addWidget(self.list_info, 1)
+        for text, on in (("Alle", True), ("Keine", False)):
+            b = QPushButton(text, autoDefault=False)
+            b.clicked.connect(lambda _=False, v=on: self._check_all(v))
+            line.addWidget(b)
+        lay.addLayout(line)
+
+    def _check_all(self, on):
+        self.list.blockSignals(True)
+        for r in range(self.list.rowCount()):
+            self.list.item(r, 0).setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+        self.list.blockSignals(False)
+        self._series_changed()
+
+    def _checked(self):
+        return [r for r in range(self.list.rowCount())
+                if self.list.item(r, 0).checkState() == Qt.CheckState.Checked]
+
+    def _show_row(self, row, *_):
+        """Angeklickte Zeile in der Vorschau zeigen."""
+        checked = self._checked()
+        if row in checked:
+            self.shown.setValue(checked.index(row) + 1)
+
+    def _rows(self):
+        return [self.scene.table.rows[r] for r in self._checked()] if self.merge else None
+
+    def _total(self):
+        return len(self._checked()) if self.merge else self.count.value()
+
     def _series_changed(self, *_):
-        n = self.count.value()
-        self.copies.setMaximum(min(200, MAX_LABELS // n))
+        n = self._total()
+        if self.merge:
+            self.list_info.setText(f"{n} von {self.list.rowCount()} ausgewählt"
+                                   + (f", höchstens {MAX_LABELS} je Auftrag" if n > MAX_LABELS else ""))
+            self.ok.setEnabled(0 < n <= MAX_LABELS)
+            if not n:
+                self.pic.clear()
+                return
+        self.copies.setMaximum(max(1, min(200, MAX_LABELS // n)))
         self.shown.setMaximum(n)
         self.shown.setSuffix(f" von {n}")
         if self.numbered:
@@ -272,7 +376,10 @@ class PrintDialog(QDialog):
 
     def _preview(self, *_):
         n = self.shown.value()
-        scene = next(self.scene.series(n, self.step.value(), n - 1))
+        rows = self._rows()
+        if rows is not None and not rows:
+            return
+        scene = next(self.scene.series(n, self.step.value(), n - 1, rows))
         img = scene.render_print()
         if scene.landscape:
             img = img.transpose(Image.Transpose.ROTATE_270)
@@ -282,12 +389,17 @@ class PrintDialog(QDialog):
     def accept(self):
         """Alle Etiketten erzeugen und prüfen, bevor etwas gedruckt wird."""
         images, errors, hints = [], [], []
+        rows = self._rows()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            for n, scene in enumerate(self.scene.series(self.count.value(), self.step.value()), 1):
+            for n, scene in enumerate(
+                    self.scene.series(self._total(), self.step.value(), rows=rows), 1):
                 e, h = scene.problems()
-                errors += [f"Etikett {n}: {t}" for t in e]
-                hints += [f"Etikett {n}: {t}" for t in h if t not in self.hints]
+                name = f"Etikett {n}"
+                if rows:
+                    name += f" ({next((v for v in rows[n - 1].values() if v), '')[:30]})"
+                errors += [f"{name}: {t}" for t in e]
+                hints += [f"{name}: {t}" for t in h if t not in self.hints]
                 images.append(scene.render_print())
         finally:
             QApplication.restoreOverrideCursor()
@@ -306,7 +418,7 @@ class PrintDialog(QDialog):
             box.exec()
             if box.clickedButton() is not go:
                 return
-        self.images = images
+        self.images, self.total = images, self._total()
         super().accept()
 
     def _check(self):
@@ -463,6 +575,7 @@ class Panel(QScrollArea):
         body = QWidget()
         lay = QVBoxLayout(body)
         lay.addWidget(self._label_group())
+        lay.addWidget(self._table_group())
         lay.addWidget(self._item_group())
         self.hint = QLabel("Objekt über die Werkzeugleiste einfügen oder auf dem Etikett anklicken.\n\n"
                            "Bilder und PDFs lassen sich auch hineinziehen.", wordWrap=True)
@@ -497,6 +610,23 @@ class Panel(QScrollArea):
         self.l_len.valueChanged.connect(self._label_edit)
         return g
 
+    def _table_group(self):
+        self.t_box = g = QGroupBox("Liste für Seriendruck")
+        lay = QHBoxLayout(g)
+        self.t_info = QLabel(wordWrap=True)
+        off = QPushButton("Entfernen")
+        off.clicked.connect(self.win.remove_table)
+        lay.addWidget(self.t_info, 1)
+        lay.addWidget(off)
+        return g
+
+    def _insert_field(self, *_):
+        name = self.field.currentData()
+        self.field.setCurrentIndex(0)
+        if name and self.item:
+            self.text.insertPlainText("{" + name + "}")
+            self.text.setFocus()
+
     def _item_group(self):
         self.g = g = QGroupBox("Objekt")
         self.f = f = QFormLayout(g)
@@ -511,6 +641,9 @@ class Panel(QScrollArea):
         self.text = row("text", "Inhalt:", QPlainTextEdit(), ("text", "qr", "barcode"))
         self.text.setFixedHeight(90)
         self.text.setTabChangesFocus(True)
+        self.field = row("field", "Spalte:", QComboBox(), ("text", "qr", "barcode"))
+        self.field.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.field.activated.connect(self._insert_field)
         self.num = row("num", "Hochzählen:", QComboBox(), ("text", "qr", "barcode"))
         self.num.setToolTip("Diese Zahl erhöht sich beim Drucken von Etikett zu Etikett")
         self.num.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -529,6 +662,8 @@ class Panel(QScrollArea):
         self.align = row("align", "Zeilen:", QComboBox(), ("text",))
         for t, v in (("Linksbündig", "left"), ("Zentriert", "center"), ("Rechtsbündig", "right")):
             self.align.addItem(t, v)
+        self.shrink = row("shrink", "", QCheckBox("Im Seriendruck verkleinern, falls zu lang"), ("text",))
+        self.shrink.toggled.connect(lambda v: self._set("shrink", v))
         self.btype = row("type", "Typ:", QComboBox(), ("barcode",))
         for t, v in (("Code 128", "code128"), ("Code 39", "code39"), ("EAN-13", "ean13"), ("EAN-8", "ean8")):
             self.btype.addItem(t, v)
@@ -592,7 +727,8 @@ class Panel(QScrollArea):
             return
         s = self.scene
         s.label = BY_ID[self.l_type.currentData()]
-        s.landscape = self.l_orient.currentIndex() == 0
+        # landscape heißt: Schrift läuft in Bandrichtung. Bei 62 × 29 mm ist das Hochformat.
+        s.landscape = (self.l_orient.currentIndex() == 0) != bool(s.label.wider_than_long)
         s.auto = self.l_auto.isChecked()
         s.length_mm = self.l_len.value()
         self.win.view.fit()
@@ -634,13 +770,18 @@ class Panel(QScrollArea):
         self.busy = True
         s = self.scene
         self.l_type.setCurrentIndex(self.l_type.findData(s.label.id))
-        self.l_orient.setCurrentIndex(0 if s.landscape else 1)
+        self.l_orient.setCurrentIndex(0 if s.landscape != bool(s.label.wider_than_long) else 1)
         self.l_auto.setChecked(s.auto)
         self.l_len.setValue(s.length_mm)
         self.lf.setRowVisible(self.l_auto, s.label.continuous)
         self.lf.setRowVisible(self.l_len, s.label.continuous and not s.auto)
         r = s.paper_rect()
         self.l_info.setText(f"{r.width() / DPMM:.0f} × {r.height() / DPMM:.0f} mm")
+
+        self.t_box.setVisible(s.table is not None)
+        if s.table:
+            self.t_info.setText(f"{Path(s.table.path).name}\n{len(s.table.rows)} Zeilen, "
+                                f"{len(s.table.headers)} Spalten")
 
         sel = [i for i in s.selectedItems() if isinstance(i, LabelItem)]
         self.item = i = sel[0] if len(sel) == 1 else None
@@ -653,6 +794,15 @@ class Panel(QScrollArea):
                 self.f.setRowVisible(w, i.kind in kinds)
             if "text" in p and self.text.toPlainText() != p["text"]:
                 self.text.setPlainText(p["text"])
+            self.f.setRowVisible(self.field, s.table is not None and "num" in p)
+            self.f.setRowVisible(self.shrink, i.kind == "text" and s.is_merge() and bool(table.fields(p["text"])))
+            if s.table:
+                self.field.clear()
+                self.field.addItem("Einfügen …", "")
+                for h in s.table.headers:
+                    self.field.addItem(h, h)
+            if i.kind == "text":
+                self.shrink.setChecked(p["shrink"])
             if "num" in p:
                 self.num.clear()
                 self.num.addItem("Nein", -1)
@@ -696,6 +846,7 @@ class MainWindow(QMainWindow):
         self.path = None
         self.scene = LabelScene()
         self.scene.label = BY_ID.get(self.settings.value("label", "62"), BY_ID["62"])
+        self.scene.landscape = not self.scene.label.wider_than_long
         self.view = View(self.scene)
         self.panel = Panel(self)
         body = QWidget()
@@ -746,6 +897,7 @@ class MainWindow(QMainWindow):
         act("Rahmen", "draw-rectangle", lambda: self.add(LabelItem("rect", 300, 150)))
         act("Linie", "draw-line", lambda: self.add(LabelItem("rect", 300, 4, filled=True)))
         tb.addSeparator()
+        act("Liste", "x-office-spreadsheet", self.open_table, "Ctrl+L")
         act("Versandmarke", "package-x-generic", self.open_shipping, "Ctrl+M")
         act("Drucken", "document-print", self.print, S.Print)
 
@@ -808,6 +960,7 @@ class MainWindow(QMainWindow):
             dst.append(self.state)
             self.state = src.pop()
             self.scene.load_dict(json.loads(self.state))
+            self._load_table_ref()
             self.timer.stop()
             self.view.fit()
             self._refresh_ui()
@@ -834,6 +987,7 @@ class MainWindow(QMainWindow):
     def new(self):
         if self._may_discard():
             self.scene.clear()
+            self.scene.table = self.scene.table_ref = None
             self.path = None
             self._reset()
 
@@ -844,6 +998,8 @@ class MainWindow(QMainWindow):
             self.open_any(f)
 
     def open_any(self, path):
+        if path.lower().endswith(table.EXTENSIONS):
+            return self.load_table(path)
         if not path.lower().endswith(".ptl"):
             # Auf leerem Etikett: Versandmarken aufbereiten, alles andere als Bild einfügen.
             if self.scene.label_items() or not self.load_shipping(path, only_with_codes=True):
@@ -858,6 +1014,7 @@ class MainWindow(QMainWindow):
             return
         self.path = path
         self.settings.setValue("dir", str(Path(path).parent))
+        self._load_table_ref()
         self._reset()
 
     def _dir(self):
@@ -927,6 +1084,55 @@ class MainWindow(QMainWindow):
             self.settings.setValue("dir", str(Path(f).parent))
             self.insert_file(f)
 
+    # --- Liste für den Seriendruck ---
+    def open_table(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Liste öffnen", self._dir(), f"Excel und CSV ({TABLE_PATTERN})")
+        if f:
+            self.settings.setValue("dir", str(Path(f).parent))
+            self.load_table(f)
+
+    def load_table(self, path):
+        try:
+            names = table.sheets(path)
+            if not names:
+                raise ValueError("Die Datei ist leer.")
+            name = names[0]
+            if len(names) > 1:
+                name, ok = QInputDialog.getItem(self, "Liste öffnen", "Tabellenblatt:", names, 0, False)
+                if not ok:
+                    return
+            t = table.read(path, name)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Liste öffnen", f"Die Liste konnte nicht gelesen werden:\n{e}")
+            return
+        s = self.scene
+        s.table, s.table_ref = t, t.ref
+        if not s.label_items():  # Startvorschlag: die ersten Spalten untereinander
+            self.add(LabelItem("text", text="\n".join("{" + h + "}" for h in t.headers[:4])))
+        self.changed(fit=True)
+        self._snapshot()
+        self.statusBar().showMessage("Liste geladen. Spalten rechts unter „Spalte“ einfügen.", 8000)
+
+    def remove_table(self):
+        self.scene.table = self.scene.table_ref = None
+        self.changed()
+
+    def _load_table_ref(self, refresh=False):
+        """Liste zum gespeicherten Verweis laden. False, wenn das nicht geht."""
+        s = self.scene
+        if not s.table_ref:
+            s.table = None
+            return True
+        if s.table and s.table.ref == s.table_ref and not refresh:
+            return True
+        try:
+            s.table = table.read(s.table_ref["path"], s.table_ref["sheet"])
+            return True
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            s.table = None
+            QMessageBox.warning(self, "Liste", f"Die Liste zum Etikett konnte nicht gelesen werden:\n{e}")
+            return False
+
     def open_shipping(self):
         f, _ = QFileDialog.getOpenFileName(self, "Versandmarke öffnen", self._dir(), f"PDF und Bilder ({PATTERN})")
         if f and self._may_discard():
@@ -971,6 +1177,7 @@ class MainWindow(QMainWindow):
             s = self.scene
             s.clear()
             s.label, s.landscape, s.auto = shipping.TAPE, True, True
+            s.table = s.table_ref = None
             for i in dlg.items:
                 s.addItem(i)
             self.path = None
@@ -1089,7 +1296,12 @@ class MainWindow(QMainWindow):
 
     # --- Drucken ---
     def print(self):
-        errors, hints = self.scene.problems()
+        # Liste frisch einlesen, damit Änderungen in Excel ankommen.
+        if self.scene.table_ref and not self._load_table_ref(refresh=True):
+            self.panel.sync()
+            return
+        self.panel.sync()
+        errors, hints = self.scene.merge_problems() if self.scene.is_merge() else self.scene.problems()
         if errors:
             QMessageBox.warning(self, "Drucken", "So kann nicht gedruckt werden:\n\n" + "\n".join(errors))
             return
@@ -1101,7 +1313,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Drucken", str(e))
                 return
             if dlg.go_on.isChecked():
-                self.scene.count(dlg.count.value() * dlg.step.value())
+                self.scene.count(dlg.total * dlg.step.value())
                 self.changed(fit=True)
                 self._snapshot()
             self.statusBar().showMessage(f"An den Drucker gesendet ({job})", 8000)

@@ -23,6 +23,11 @@ class Label:
     def continuous(self):
         return self.length_mm == 0
 
+    @property
+    def wider_than_long(self):
+        """Etikett liegt quer auf der Rolle, z. B. 62 × 29 mm."""
+        return self.length_mm and self.width_mm > self.length_mm
+
 
 def _tape(mm, total, printable, offset):
     return Label(str(mm), f"Endlosband {mm} mm", mm, 0, (total, 0), (printable, 0), offset, 35)
